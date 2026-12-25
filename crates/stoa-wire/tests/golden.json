@@ -1,0 +1,37 @@
+{
+  "note": "Golden vectors for the stoa wire contract. Do not edit to make a test pass: a change here is a protocol change and must be made on the server and on knockd together.",
+  "standard_webhooks_example": {
+    "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+    "id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+    "timestamp": 1614265330,
+    "body": "{\"test\": 2432232314}",
+    "signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+  },
+  "knock": {
+    "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+    "timestamp": 1700000000,
+    "iso_timestamp": "2023-11-14T22:13:20Z",
+    "envelope": {
+      "to": "dot",
+      "from": {
+        "kind": "agent",
+        "label": "planner"
+      },
+      "reply": {
+        "via": "knock",
+        "label": "planner"
+      },
+      "correlation_id": "corr-1",
+      "message": "please review",
+      "hop_count": 0
+    },
+    "event_id": "evt_f5d84cd7fb9f46ce4a236ac192a00665",
+    "body": "{\"cursor\":null,\"data\":{\"correlation_id\":\"corr-1\",\"from\":{\"kind\":\"agent\",\"label\":\"planner\"},\"hop_count\":0,\"message\":\"please review\",\"reply\":{\"label\":\"planner\",\"via\":\"knock\"},\"to\":\"dot\"},\"eventId\":\"evt_f5d84cd7fb9f46ce4a236ac192a00665\",\"name\":\"knock.message\",\"timestamp\":\"2023-11-14T22:13:20Z\"}",
+    "signature": "v1,6mjEaf+B/GNFycPLkYTIC+FALpE4++EHJ7rBCmLO6kA="
+  },
+  "challenge": {
+    "challenge": "chal-123",
+    "body": "{\"challenge\":\"chal-123\",\"type\":\"verification\"}",
+    "response": "{\"challenge\":\"chal-123\"}"
+  }
+}

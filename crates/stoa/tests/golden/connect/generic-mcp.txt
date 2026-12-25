@@ -1,0 +1,14 @@
+Any MCP client that speaks streamable HTTP:
+
+  server URL: https://stoa.example.test/mcp
+  transport:  streamable HTTP
+
+Sign-in is OAuth 2.1 with PKCE (S256) and dynamic client registration; the client discovers everything from the resource URL.
+  authorization endpoint: https://stoa.example.test/authorize
+  token endpoint:         https://stoa.example.test/token
+  registration endpoint:  https://stoa.example.test/register
+Scopes offered: opencode.use opencode.admin knock.send
+
+Static key: send the header
+
+  Authorization: Bearer <KEY>

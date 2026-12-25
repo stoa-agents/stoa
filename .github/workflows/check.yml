@@ -1,0 +1,84 @@
+name: Check
+on:
+  pull_request:
+    branches: [main, staging]
+    paths:
+      - 'crates/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Dockerfile'
+      - 'peer/**'
+      - 'scripts/**'
+      - '.github/workflows/check.yml'
+      - '.github/workflows/publish.yml'
+      - '.github/workflows/release.yml'
+permissions:
+  contents: read
+concurrency:
+  group: stoa-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify (scripts/verify.sh, every stage, in containers)
+        run: bash scripts/verify.sh
+  privacy-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Privacy audit (public-safe rules; the private deny-list is local only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STOA_AUDIT_REQUIRE_GH: '1'
+        run: bash scripts/privacy-audit.sh
+      - name: Private deny-list check (optional; only when the STOA_DENYLIST secret exists)
+        env:
+          DENYLIST_SECRET: ${{ secrets.STOA_DENYLIST }}
+          GH_TOKEN: ${{ github.token }}
+          STOA_AUDIT_REQUIRE_GH: '1'
+        run: |
+          if [ -z "$DENYLIST_SECRET" ]; then
+            echo "STOA_DENYLIST is not set (a fork, or a repository without the optional secret): skipping the deny-list check. The generic checks above still ran."
+            exit 0
+          fi
+          # The list goes to a temp file outside the workspace and is never printed.
+          list="$(mktemp -p "$RUNNER_TEMP")"
+          out="$(mktemp -p "$RUNNER_TEMP")"
+          trap 'rm -f "$list" "$out"' EXIT
+          printf '%s\n' "$DENYLIST_SECRET" > "$list"
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [ "${#line}" -ge 3 ] && echo "::add-mask::$line"
+          done < "$list"
+          rc=0
+          # Report file and line of a hit but never any part of the matched text.
+          for cmd in "scripts/privacy-scan.sh --all" "scripts/privacy-audit.sh"; do
+            STOA_DENYLIST="$list" STOA_AUDIT_STRICT=1 bash $cmd > "$out" 2>&1 || rc=1
+            sed -E 's/\[[^]]*\]/[masked]/g' "$out"
+          done
+          exit $rc
+  external-hosts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: External hosts (every host in a tracked file is allowlisted; needs no secret)
+        run: bash scripts/check-external-hosts.sh --self-test

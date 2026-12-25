@@ -1,0 +1,93 @@
+diff --git a/peer/openbot-peer.mjs b/peer/openbot-peer.mjs
+index 74653c9..0f51698 100644
+--- a/peer/openbot-peer.mjs
++++ b/peer/openbot-peer.mjs
+@@ -1935,6 +1935,79 @@ function isConversationWithReadState(value) {
+   return isDynamicRecord(value) && isConversationSnapshot(value) && (value.readState === undefined || isConversationReadState(value.readState));
+ }
+ 
++// LOCAL PATCH (Stoa local patch): tolerant conversation
++// decoding. The stock all-or-nothing validator above refuses a whole
++// conversation when a single message carries a field shape this
++// bundle's contracts do not recognize (observed live: some agents'
++// conversations unreadable while others read fine). The tolerant
++// decoder keeps the envelope strict (record, agentId, messages array)
++// but repairs messages field by field: optional fields that fail their
++// validator are dropped, core fields are kept, and a message whose
++// core cannot be salvaged is replaced by a visible placeholder so the
++// rest of the conversation still reads.
++function repairConversationMessage(value) {
++  if (!isDynamicRecord(value))
++    return null;
++  if (isConversationMessage(value))
++    return value;
++  const repaired = {};
++  for (const key of ["id", "text", "createdAt", "author", "status"])
++    repaired[key] = value[key];
++  const optional = [
++    ["turnId", (v) => isIdentifier(v)],
++    ["itemType", (v) => isBoundedString(v, INPUT_LIMITS.identifier)],
++    ["source", (v) => v === "user" || v === "assistant" || v === "agent" || v === "system" || v === "routine"],
++    ["senderAgentId", (v) => isIdentifier(v)],
++    ["senderMember", isConversationMessageSender],
++    ["replyToMessageId", (v) => v === null || isIdentifier(v)],
++    ["attachments", (v) => Array.isArray(v) && v.length <= INPUT_LIMITS.attachments && v.every(isAttachmentSummary)],
++    ["voiceRecording", isAttachmentSummary],
++    ["delivery", isConversationDelivery],
++    ["steered", (v) => v === true],
++    ["exchange", isAgentExchangeSummary],
++    ["reaction", (v) => v === null || isMessageReaction(v)],
++    ["reactions", (v) => Array.isArray(v) && v.length <= INPUT_LIMITS.teamMembers && v.every(isConversationReaction)],
++    ["routine", (v) => isDynamicRecord(v) && isIdentifier(v.routineId) && isIdentifier(v.runId) && isBoundedString(v.name, INPUT_LIMITS.routineName) && isBoundedString(v.scheduledFor, 160)],
++    ["imageGeneration", isImageGenerationInfo],
++    ["videoGeneration", isVideoGenerationInfo],
++    ["questionPrompt", isConversationQuestionPrompt],
++    ["plan", isConversationPlan],
++    ["subagents", isConversationSubagents],
++    ["memoryChanges", isConversationMemoryChanges],
++    ["instructionsChange", isAgentInstructionsChange],
++    ["skillSuggestion", isConversationSkillSuggestion],
++    ["uiBlock", isConversationUiBlock],
++    ["nearPayment", isConversationNearPayment],
++    ["trace", isConversationTurnTrace]
++  ];
++  for (const [key, valid] of optional) {
++    if (value[key] !== undefined && valid(value[key]))
++      repaired[key] = value[key];
++  }
++  return isConversationMessage(repaired) ? repaired : null;
++}
++function tolerantConversationWithReadState(value) {
++  if (!isDynamicRecord(value) || !isIdentifier(value.agentId) || !Array.isArray(value.messages))
++    throw new Refusal("invalid_response");
++  const messages = value.messages.map((message, index) => repairConversationMessage(message) ?? {
++    id: isDynamicRecord(message) && isIdentifier(message.id) ? message.id : `omitted-${index}`,
++    text: "[message omitted: this client could not decode its format]",
++    createdAt: isDynamicRecord(message) && isBoundedString(message.createdAt, 160) ? message.createdAt : "1970-01-01T00:00:00.000Z",
++    author: "assistant",
++    status: "completed"
++  });
++  const snapshot = {
++    agentId: value.agentId,
++    threadId: isIdentifier(value.threadId) ? value.threadId : null,
++    activeTurnId: isIdentifier(value.activeTurnId) ? value.activeTurnId : null,
++    revision: isNumber(value.revision) && Number.isInteger(value.revision) && value.revision >= 0 ? value.revision : 0,
++    messages
++  };
++  if (value.readState !== undefined && isConversationReadState(value.readState))
++    snapshot.readState = value.readState;
++  return snapshot;
++}
++
+ // packages/contracts/src/ipc-agent-tasks.ts
+ var AGENT_TASK_LIMIT_MAX = 4;
+ var HOST_AGENT_TASK_LIMIT_MAX = 64;
+@@ -86994,7 +87067,7 @@ var sdk = {
+     channels: teamChannelsApi(request, () => has("routines-once-v1"))
+   }),
+   threads: (request, agentId) => runTeamEffect(listAgentTasks(request, agentId)),
+-  read: (request, agentId, taskId) => taskId ? runTeamEffect(readAgentTask(request, { agentId, taskId })) : request("GET", TEAM_API_ROUTES.agent.conversation(agentId), check2(isConversationWithReadState)),
++  read: (request, agentId, taskId) => taskId ? runTeamEffect(readAgentTask(request, { agentId, taskId })) : request("GET", TEAM_API_ROUTES.agent.conversation(agentId), tolerantConversationWithReadState),
+   send: (request, { agentId, taskId, text, clientMessageId }) => taskId ? runTeamEffect(sendAgentTaskMessage(request, { agentId, taskId, text, clientMessageId })) : request("POST", TEAM_API_ROUTES.agent.messages(agentId), check2(isQueuedMessageReceipt), {
+     text,
+     clientMessageId,

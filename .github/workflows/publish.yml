@@ -1,0 +1,61 @@
+name: Publish stoa image
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed full main commit
+        required: true
+        type: string
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: stoa-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.revision && github.repository == format('{0}/stoa', github.repository_owner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test (all shipped features)
+        run: cargo test --locked -p stoa --features knock,openbot,instabox,krino
+      # Main releases always build with knock, openbot, instabox and
+      # krino on: image.sh receives them via IMAGE_FEATURES, and the
+      # probes below verify the shipped image.
+      - name: Compute lowercase image name
+        run: |
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "OWNER_LC=$owner" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/$owner/stoa:sha-$GITHUB_SHA" >> "$GITHUB_ENV"
+      - name: Build and probe the image (knock + openbot on)
+        env:
+          IMAGE_FEATURES: knock,openbot,instabox,krino
+        run: bash scripts/image.sh "$IMAGE"
+      - name: Probe knock tools and MCP Events capability
+        run: bash scripts/probe-knock-image.sh "$IMAGE"
+      - name: Probe openbot catalog and policy-gated visibility
+        run: bash scripts/probe-openbot-image.sh "$IMAGE"
+      - name: Probe OpenBot peer sidecar starts in the image
+        run: bash scripts/probe-peer-image.sh "$IMAGE"
+      - name: Publish immutable tag and verify package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="$IMAGE"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "refusing to overwrite existing immutable tag $image" >&2
+            exit 1
+          fi
+          docker push "$image"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image")"
+          echo "published $digest"
+          gh api "users/$OWNER_LC/packages/container/stoa" \
+            --jq '{id, name, visibility}'
+          docker pull "$digest" >/dev/null
+          echo "verified pull by digest: $digest"

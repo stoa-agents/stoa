@@ -1,0 +1,15 @@
+[package]
+name = "stoa-wire"
+version = "0.1.0"
+edition = "2021"
+description = "Stoa wire contract: the knock envelope and Standard Webhooks signing, shared by the server and knockd"
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

@@ -1,0 +1,7 @@
+target
+.git
+data
+*.sqlite*
+node_modules
+peer/node_modules
+.env*

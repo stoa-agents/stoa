@@ -1,0 +1,83 @@
+# Hosts that tracked files may mention (checked by scripts/check-external-hosts.sh).
+# One entry per line: an exact host, or '*.suffix' (the suffix must contain a dot: no TLD
+# wildcards). '#' starts a comment. Add a host only if it is a public domain, address or
+# reserved name this project legitimately references; never a private or personal host.
+
+# --- local and reserved addresses -------------------------------------------------------
+localhost
+127.0.0.1
+0.0.0.0
+::1
+
+# --- reserved example names (RFC 2606 / RFC 6761), used by docs and tests ---------------
+*.example.com
+*.example.org
+*.example.net
+*.example.test
+*.example.invalid
+*.evil.example
+a.example
+h.example
+s.example
+x.example
+y.example
+idp.example
+evil.example
+newclient.example
+only.example
+evil.invalid
+openbot.invalid
+self-test.invalid
+account.invalid
+example.com
+example.org
+example.net
+
+# --- address literals in the callback and base-URL guard tests (private, link-local and
+# --- cloud-metadata ranges the guards must refuse; 8.8.8.8 is a public resolver used as a
+# --- "public address is allowed" case) --------------------------------------------------
+10.0.0.1
+10.0.0.5
+100.64.0.1
+100.100.100.200
+169.254.169.254
+192.168.1.1
+192.168.1.5
+192.168.2.5
+8.8.8.8
+metadata.google.internal
+metadata.google.com
+
+# --- code hosting, registries and build inputs ------------------------------------------
+github.com
+ghcr.io
+docker.io
+gcr.io
+registry.npmjs.org
+
+# --- products and standards this project integrates with or documents -------------------
+claude.ai
+chatgpt.com
+developers.openai.com
+gadgets.muse.ai
+api.instabox.sh
+www.standardwebhooks.com
+www.apple.com
+# Google's OAuth redirect hosts, allowed by default as client redirect patterns.
+oauth-redirect.googleusercontent.com
+oauth-redirect-sandbox.googleusercontent.com
+oauth-redirect-test.googleusercontent.com
+# Negative-test hosts that imitate the entries above.
+chatgpt.com.evil.example
+oauth-redirect.googleusercontent.com.evil.example
+
+# --- vendored peer bundle (peer/openbot-peer.mjs, built from the upstream OpenBot peer;
+# --- see peer/UPSTREAM): its own product domains, third-party services named in its
+# --- messages and model catalog, and a licence-comment link ------------------------------
+openbot.run
+*.openbot.run
+sunra.ai
+higgsfield.ai
+huggingface.co
+kimi.com
+paulmillr.com

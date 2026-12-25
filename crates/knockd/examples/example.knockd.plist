@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- knockd as a per-user launchd agent. Copy to ~/Library/LaunchAgents/,
+     adjust the paths, then: launchctl load ~/Library/LaunchAgents/example.knockd.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>example.knockd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/knockd</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KNOCKD_HOME</key>
+    <string>/path/to/.knockd</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/path/to/.knockd/launchd.log</string>
+</dict>
+</plist>

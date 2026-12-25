@@ -1,0 +1,124 @@
+# Security
+
+## Trust model
+
+Guard the edge, trust the mesh. Stoa's security lives at the boundary: OAuth
+and scopes on `/mcp`, HMAC signatures on webhooks, allowlists for callbacks,
+redirects and hosts, module activation, and host hygiene. Inside the mesh,
+identity is the permission: there are no per-message gates, and a receipt means
+delivered, not trusted or answered. Text that arrives from another participant
+or a session is untrusted data, never an approval.
+
+## Claims
+
+Every claim names the test that enforces it, as `test:<target>::<name>`.
+`<target>` is an integration test file in `crates/stoa/tests/` or `lib` for a
+unit test in `crates/*/src/`. A claim with no existing test fails the docs
+check (`cargo test -p stoa --test docs`).
+
+- Credentials for upstream servers are files in the secrets directory,
+  referenced by `credential_ref`; no registration tool accepts a password or key
+  as an argument.
+  `test:integration::upstream_credentials_are_referenced_by_name_not_passed_as_tool_arguments`
+- Webhook signing secrets belong to one subscriber, are returned once at
+  registration and never listed.
+  `test:knock::webhook_secret_generated_per_subscriber_and_shown_once`
+- Webhook signing secrets are never logged at any level.
+  `test:knock::webhook_signing_secrets_are_never_logged`
+- The caller's MCP access token is never forwarded to an upstream server; each
+  upstream call carries only that server's own credential.
+  `test:integration::mcp_access_tokens_are_not_forwarded_upstream`
+- The access token a client receives from the OAuth facade is issued by Stoa,
+  not passed through from the identity provider, and refresh tokens are stored
+  only as hashes.
+  `test:integration::facade_tokens_are_stoa_issued_and_refresh_tokens_are_not_stored_in_clear`
+- Scopes are enforced per tool on the server: a caller without the scope cannot
+  list or call the tool, and module scopes do not cross.
+  `test:registry::admin_tools_hidden_and_refused_without_scope`
+  `test:knock::openbot_scope_boundary`
+  `test:lib::oauth::tests::grant_scopes_no_crossing`
+- `approvals.answer` is never implied by any other scope, admin scopes
+  included, and is not granted by default or in loopback development mode.
+  `test:lib::auth::tests::approvals_never_implied_and_not_in_dev`
+  `test:lib::oauth::tests::approvals_granted_only_on_explicit_request_and_entitlement`
+- Dynamic client registration accepts only allowlisted redirect URIs.
+  `test:integration::oauth_facade_flow`
+- PKCE with S256 is required to authorize.
+  `test:integration::pkce_s256_is_required`
+- `/mcp` refuses a request whose `Host` header is not in the allowlist
+  (`STOA_ALLOWED_HOSTS`), even with a valid key.
+  `test:integration::host_allowlist_rejects_unknown_host`
+- `/mcp` refuses any request that carries an `Origin` header unless
+  `STOA_DENY_ORIGIN` is turned off.
+  `test:integration::origin_header_is_denied_by_default`
+  `test:integration::origin_denial_can_be_switched_off`
+- Registered OpenCode and InstaBox server URLs may not embed credentials or
+  name cloud-metadata hosts, and Krino endpoints are refused unless HTTPS (or an
+  explicit loopback opt-in) and never follow redirects.
+  `test:lib::opencode::tests::url_normalization`
+  `test:lib::instabox::tests::base_url_validation`
+  `test:krino::krino_http_requires_explicit_loopback_opt_in_and_rejects_redirects`
+- Webhook callbacks must be public https or same-host loopback http unless an
+  operator allows more; link-local and cloud-metadata addresses can never be
+  allowed; every resolved address must pass and the checked address is the one
+  connected to.
+  `test:lib::knock::tests::allowed_range_admits_private_targets_over_http_and_https`
+  `test:lib::knock::tests::disallowed_range_is_still_refused`
+  `test:lib::knock::tests::metadata_and_link_local_are_never_allowed`
+  `test:lib::knock::tests::every_resolved_address_must_pass_and_is_the_one_pinned`
+  `test:registry::callback_ranges_seed_once_and_refuse_the_floor`
+- Webhook delivery does not follow redirects.
+  `test:knock::webhook_delivery_does_not_follow_redirects`
+- The admin UI is reachable only with a session that holds `stoa.admin`, and
+  the session ends when the key that opened it is disabled.
+  `test:admin_ui::admin_pages_refuse_without_a_session`
+  `test:admin_ui::sign_in_requires_stoa_admin`
+  `test:admin_ui::session_ends_when_its_key_is_disabled`
+- Every admin UI change needs a same-origin request and the session's CSRF
+  token; the pages load no script or external asset and the session cookie is
+  HttpOnly and SameSite=Strict.
+  `test:admin_ui::mutations_need_same_origin_and_the_csrf_token`
+- The admin UI never renders keys, secrets or hashes; a new one is shown once,
+  in the response that created it.
+  `test:admin_ui::secrets_are_never_rendered_and_one_time_values_show_once`
+- Admin UI changes go through the same registry code as the `admin.*` tools.
+  `test:admin_ui::ui_changes_use_the_registry_paths_of_the_admin_tools`
+- A disabled module's tools leave `tools/list` and calls to them are refused,
+  immediately and across restarts; disabling every module never removes admin
+  access.
+  `test:admin_ui::disabling_a_module_hides_and_refuses_its_tools_immediately`
+  `test:admin_ui::disabling_every_module_never_removes_admin_access`
+  `test:admin_ui::module_state_survives_a_restart`
+- The last active credential holding `stoa.admin` cannot be disabled or deleted
+  through the tools or the UI.
+  `test:admin_ui::the_last_admin_credential_cannot_be_disabled_or_deleted`
+- Local sign-in stores passwords as Argon2id hashes with unique salts.
+  `test:lib::local_auth::tests::password_hash_is_argon2id_with_unique_salts`
+- Local sign-in requires a CSRF token and a same-origin request, and is rate
+  limited.
+  `test:local_auth::local_login_csrf_origin_and_transport_guards`
+  `test:local_auth::local_login_rate_limit_is_bounded`
+- Local sign-in ignores forwarded headers unless they come from a trusted
+  proxy, and refuses plain HTTP except for direct loopback use.
+  `test:lib::local_auth::tests::trusted_proxy_forwarded_and_proxied_plaintext_fail_closed`
+  `test:local_auth::local_login_rejects_forwarded_only_and_proxied_plaintext`
+- Disabling, expiring or resetting a local account invalidates its tokens on
+  the next request.
+  `test:local_auth::local_disable_expiry_reset_and_version_bump_invalidate_immediately`
+
+## Operating notes
+
+These are advice, not claims.
+
+- Anyone with the signing key can mint tokens, and anyone with the secrets
+  directory holds every upstream credential. Protect both, run behind a TLS
+  proxy, and run as a dedicated user.
+- Webhook secrets are stored as-is in the database (the signer needs them
+  back), so the database file is as sensitive as the signing key.
+- The MCP library echoes tool results, including a one-time webhook secret,
+  when logging at trace level. Keep production at debug or below.
+- Keep one admin key as break-glass. Local accounts and IdP claims are not
+  counted when Stoa protects the last admin; `stoa admin-key-add` on the host
+  is the recovery path.
+- An OpenCode server with no password is open to anyone who can reach it; fix
+  that at that server.

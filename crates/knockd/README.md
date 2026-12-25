@@ -1,0 +1,135 @@
+# knockd
+
+A small sidecar that gives an agent a live **knock** inbox on Stoa.
+
+stoa's `mcp-events` knock backend delivers each knock as a signed
+[Standard Webhooks](https://www.standardwebhooks.com/) POST to a public
+callback URL (`events/subscribe` with `delivery.mode = "webhook"`).
+knockd receives those POSTs, verifies them and spools them to disk. An agent
+blocks on `knockd wait`, which exits as soon as a knock is there, so the agent
+is woken only when a message actually arrives and spends nothing while idle.
+
+```
+stoa --signed POST--> public https URL (cloudflared) --> knockd serve --> spool/new
+                                                                              |
+                                        agent <-- exits with KNOCK line -- knockd wait
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `knockd init --label L --callback https://host/knock --server URL [--listen 127.0.0.1:8787]` (`--server` is required the first time; re-running keeps the configured one) | Writes the config and generates a `whsec_` signing secret |
+| `knockd login [--port 8791]` | Registers its own public OAuth client (DCR + PKCE), runs a one-time browser sign-in, then claims the label with backend `mcp-events` |
+| `knockd claim [--label L]` | Claims labels with the token a previous `login` stored. HTTP only, never a browser; with no usable token it exits non-zero and says to run `login` |
+| `knockd serve [--no-subscribe]` | Runs the receiver: answers the subscription challenge, verifies signatures (±5 min), de-duplicates by event id and spools. It (re)subscribes on start with `ttlMs: null`, so the subscription never expires. It reloads `config.json` while running (see below) |
+| `knockd subscribe` | (Re)subscribes by hand while `serve` is running (stored token, no browser) |
+| `knockd wait [--label L] [--timeout SECS] [--peek]` | Prints one `KNOCK {json}` line per pending knock and exits 0. Exits 3 on timeout |
+| `knockd release --label L` | Gives up the listener hold after a knock |
+| `knockd launch --label L` | Runs a pending launch request as the current user (spawned by `serve`) |
+| `knockd doctor [--label L]` | Probes that each callback URL reaches `serve` (see Tunnel); exits 0 only if all do |
+| `knockd status` | Shows the config, token state and, per inbox, callback, subscription, secret and spool counts |
+| `knockd inbox add LABEL [--callback URL] [--local]` / `inbox list` | Adds an inbox and registers it in one step (see below) |
+| `knockd test-deliver [--label L] [--from FROM_LABEL] [--message T]` | POSTs a locally signed fake knock to the running `serve` |
+
+State lives in `--home DIR`, `$KNOCKD_HOME` or `%USERPROFILE%\.knockd`:
+`config.json`, `secret.txt`, `tokens.json` (the refresh token rotates on use, and a lock file guards refreshes), `spool/{new,done,tmp}` and `knockd.log`.
+
+## Multiple inboxes
+
+One `serve` can serve several labels. The `label` / `callback_url` in `config.json` is the primary inbox (default for `wait`, secret in `secret.txt`, spool in `spool/`). Extra inboxes live in an optional `inboxes` array, so a single-label config loads unchanged:
+
+```json
+{
+  "server": "https://stoa.example.com", "label": "main.claude",
+  "callback_url": "https://host/knock", "listen": "127.0.0.1:8787",
+  "inboxes": [ { "label": "codex" } ]
+}
+```
+
+Each extra entry takes optional `callback_url` (default: primary origin + `/knock/<label>`; an override must keep the path `/knock/<label>`, otherwise the inbox is reported as an error), `secret_file` and `spool_dir` (default `inboxes/<label>/secret.txt` and `inboxes/<label>/spool`, relative to the home dir). `knockd inbox add codex` edits the config, creates the secret and spool, claims the label and subscribes it, using the token `login` stored (so run `login` once first; one OAuth token covers all labels). It is idempotent: an inbox that already has a subscription is left alone and nothing is sent. A running `serve` needs no restart: it watches `config.json` and swaps its routes when the file changes, so the label is answered a moment after it is added (a new label is not subscribed by the reload itself; `inbox add` does that once `serve` answers for it). Spool and subscriptions are on disk and survive reloads; a config that no longer parses is logged and ignored. With no `serve` running, `inbox add` claims the label and `serve` subscribes it on its next start. `--local` only edits the config. A changed `listen` address still needs a restart. The tunnel must route `/knock/*` to `serve`.
+
+Labels are directory names: letters, digits, `_`, `-` and inner dots, no reserved Windows names, unique case-insensitively. A broken extra inbox is logged, shown as `ERROR` by `status`, and skipped; the primary and healthy inboxes keep working (`login`/`subscribe` report every failure and exit non-zero). Config updates are serialized with `config.lock`.
+
+Routing: `POST /knock/<label>` is verified with that label's secret; unknown labels get 404, a wrong secret 401. The primary's configured callback path keeps working. `knockd wait --label codex` only consumes that inbox's spool.
+
+## On-knock launch hook
+
+Optional, per inbox. With no `on_knock` profile nothing changes. Trust model: **guard the edge, trust the mesh**. The webhook HMAC and the profile's `members` list (checked against the envelope's `from.label`) are the strict checks; a sender not in `members` gets HTTP 403 and the knock is not spooled. A knock that passes both is trusted: it may choose cwd, CLI, mode, session and permission mode, and the profile only supplies defaults. Knock text is the sender's request, not a system instruction; the launched prompt frames it that way.
+
+```json
+"on_knock": {
+  "members": ["planner"],
+  "cwd": "C:\\work\\project", "cli": "claude", "mode": "fresh", "permission_mode": "acceptEdits",
+  "listener_hold_secs": 600,
+  "templates": { "codex.fresh": ["codex", "exec", "--cd", "{cwd}", "{prompt}"] },
+  "grace_secs": 5,
+  "trigger_timeout_secs": 30
+}
+```
+
+`on_knock` sits at the top level of `config.json` for the primary inbox, or inside an `inboxes` entry. Only `members` is needed; the rest are defaults. A configured `trigger` that runs longer than `trigger_timeout_secs` is killed and its knocks go back to the spool. `members` entries are matched **exactly** against the envelope's `from.label` (`"planner"` does not match `"other.planner"`); an **empty or missing `members` rejects every knock**. Rejections are logged with the sender label and a pointer to `on_knock.members`. Use `knockd test-deliver --from planner` to send a fake knock with a given `from.label`.
+
+**knockd runs entirely in user context.** `serve` is a per-user task (see below), the launched CLI is a child of it, and the config is the user's own, so there is no local privilege boundary and none is needed: the edge is the HMAC plus the `members` check. As defence in depth, every inbox path (`secret_file`, `spool_dir`, and the directory holding launch state) must resolve inside the knockd home (absolute paths, `..` escapes and symlinks/junctions are rejected; an offending extra inbox is skipped and shown as `ERROR` in `status`, a failing primary is fatal), runtime directories are only created through one link-refusing helper, and the listener files that `serve` and `release` delete must be plain files named `<pid>.json`, never followed through links.
+
+**Why 403 and not 200-and-drop.** stoa (`src/knock.rs`, `post_signed`) retries any non-2xx callback response up to 5 times with exponential backoff, and then reports the delivery as failed to the sender. Only HTTP 410 removes the subscription, and 413 is not retried; nothing disables or unsubscribes a subscription because of other statuses. So a 403 for one stray sender gives that sender a failed receipt (the right signal) and leaves the subscription intact. knockd never answers 410 for a sender problem. Cost: five retries, so five log lines per stray knock.
+
+**Flow.** 1) `knockd wait` (not `--peek`) on an inbox with a profile keeps a heartbeat file in `listeners/` (one per process, fresh for 10 s, so a crash goes stale by itself; one waiter exiting never removes another's). When `wait` returns a knock its file is held for `listener_hold_secs` (default 600) instead of deleted, so knocks arriving while the agent works are left for its next `wait` and do not start a second session. `knockd release --label L` gives the slot up; a `wait` that ends with no knock drops its file. While a listener is live, knocks are left for it. 2) With no live listener, `serve` takes pending knocks from members (older than `grace_secs`, so a restarting `wait` can win), moves them to `done/` (so `wait` never replays them), writes `launch-request.json` and starts the runner. 3) `serve` spawns `knockd launch --label L` (as the same user, hidden and detached; or runs the opt-in `trigger` argv, e.g. to hand off to a scheduled task); it runs the request's argv in the cwd, detached from any window, and appends to `launches.jsonl`. 4) One launch per label at a time: knocks arriving meanwhile stay spooled, and when the process exits a pending spool launches again with all of it. Pending knocks with different cwd/CLI/mode/session/permission mode launch separately. **Delivery guarantee.** At least once before the CLI starts, at most once after. If the runner never starts (90 s) or the spawn fails (CLI not on PATH, bad cwd, command line over 32,767 characters on Windows), the knocks go back to `new/` and are retried with backoff (90 s, 3 min, ...); the third failure moves them to `spool/failed/` with an audit line. Once the CLI has started, a non-zero exit is not retried (that would loop on a deterministic failure): the knocks move to `spool/failed/` and an `exit` line records the code. A runner that dies after starting also sends its knocks to `failed/`.
+
+**Knock to launch spec.** If `data.message` is a JSON object with a `launch` key (the whole message, or in a ```json fence), these optional fields are read: `cwd`, `cli` (`claude`|`codex`), `mode` (`fresh`|`resume`|`continue`), `session`, `permission_mode`, `prompt`, `context` (list of refs such as issue/PR URLs). Otherwise the whole message is the prompt. Unknown `cli`/`mode` values fall back to the profile; `resume` without a session becomes `continue`.
+
+**Commands** are argv templates (never a shell string), keyed `<cli>.<mode>`, with `{prompt} {session} {permission_mode} {cwd}` placeholders; overrides go in `templates`. Defaults (flags checked against `claude --help` and `codex exec --help`):
+
+| key | argv |
+|---|---|
+| claude.fresh | `claude -p {prompt} --permission-mode {permission_mode}` |
+| claude.resume | `claude --resume {session} -p {prompt} --permission-mode {permission_mode}` |
+| claude.continue | `claude --continue -p {prompt} --permission-mode {permission_mode}` |
+| codex.fresh | `codex exec {prompt}` |
+| codex.resume | `codex exec resume {session} {prompt}` |
+| codex.continue | `codex exec resume --last {prompt}` |
+
+On Windows, `claude`/`codex` must resolve to an `.exe`; for npm `.cmd` shims, put the full path in a template.
+
+**Prompt.** Per knock: `Knock from <from.label> via knockd inbox <L> (correlation <id>, event <event_id>, <timestamp>). <from.label> asks: <prompt>. Context: <refs>. Reply by knock_send to <reply.label> with correlation_id <id>.`, one paragraph per pending knock.
+
+**Install (Windows).** `scripts/install-windows.ps1` (elevated PowerShell, run by you as the user that owns the Claude/Codex logins; it aborts if the elevated account differs from `-User`) registers the tunnel service and `knockd serve` as a task **under your own account, at logon, RunLevel Limited, restarting on failure**. Paths default to `%USERPROFILE%` locations; pass `-Knockd`, `-KnockdHome`, `-TunnelConfig`, `-TunnelName` to change them. If an older SYSTEM task named `knockd` exists, the script says so, stops it and replaces it; this happens only when you run the script, so review it first. After registering it checks the task result and that the port from `config.json` is bound by the *new* process, and warns if an old serve still holds it.
+
+- **No console window.** knockd is a console program (agents read its stdout), so the task starts it through `conhost.exe --headless` (Windows 10 1809+/11): no window, nothing to close by accident. I chose this over a VBS or PowerShell wrapper because it adds no script host, no deprecated component and the task still tracks the real process for restart-on-failure. On a Windows without `--headless`, use `powershell.exe -WindowStyle Hidden -Command "& 'knockd.exe' serve ..."` as the task action.
+- **Sessions survive a serve restart.** `serve` spawns `knockd launch` with `CREATE_BREAKAWAY_FROM_JOB` (falling back to a normal spawn if the job forbids it), so restarting the task does not kill a running agent. Still, do not re-run the installer while an agent is mid-run.
+- A logon task only runs while you are logged on; "whether logged on or not" needs a stored credential (Windows keeps your password), so it is not the default.
+- There is no separate launch task: `serve` spawns the runner itself.
+
+**Audit.** `launches.jsonl` in the inbox's dir (the home dir for the primary): a `launch` line (time, event ids, sender, resolved spec, argv, pid) and an `exit` line (same `id`, `exit_code`), plus `spawn_failed`, `not_started`, `runner_lost` and `error` lines. It rotates at 5 MB to `launches.jsonl.1` (one old file kept). No secrets are written. The CLI's output goes to `launch-output.log`. `knockd status` shows the profile, whether a listener is live and the last launch.
+
+## Tunnel
+
+stoa pushes each knock to the callback URL, so that URL has to reach `serve`. A tunnel (or any reverse proxy) is only needed when something outside the host must reach knockd: stoa lives elsewhere and knockd sits behind NAT or a firewall. If stoa can already reach `serve` directly (same host, or a network range its operator allowed for callbacks) no tunnel is involved.
+
+The one rule: route the **`/knock/*` prefix** to knockd's `listen` address, path unchanged. Nothing else on knockd needs to be public. Then:
+
+```sh
+knockd doctor            # every inbox; --label L for one
+```
+
+`doctor` sends each inbox's own signed verification challenge to its configured callback URL, the same request stoa makes when it subscribes. It exits 0 only when the challenge comes back, which proves the prefix is routed, `serve` has the label and the secret matches. A 404 means the prefix is not routed (or the label is unknown), no answer means `serve` or the tunnel is down. Placeholders in `callback_url` such as `https://<public-host>/knock` become real only in your own `config.json`.
+
+## Running as a service
+
+`examples/knockd.service` (systemd user unit) and `examples/example.knockd.plist` (launchd agent) use placeholder paths. `scripts/lint-services.sh` validates them in a container and runs in CI; `scripts/lint-services.sh --self-test` shows the lint rejects a broken copy. On Windows see the install script above.
+
+## Notes
+
+- **Label ownership.** stoa binds a label to the principal **and** the OAuth client. Only knockd's own client can subscribe to its label or read it. Anyone with `knock.send` can knock it.
+- **No fallback.** `mcp-events` doesn't fall back to an inbox. If `serve` is down for longer than the server's retry window (5 attempts, ~15 s), that knock fails and the sender gets a failed receipt.
+- **Callback URL.** By default it must be public https (or loopback http on the stoa host); the server refuses private addresses unless its operator allowed the range. See the next section for when a tunnel is needed.
+
+## Build
+
+Pure-Rust dependencies. TLS goes through native-tls (SChannel on Windows).
+
+```powershell
+cargo +stable-x86_64-pc-windows-gnu build --release
+```
+
+`native-tls` is pinned to 0.2.14 and `schannel` to 0.1.27. Newer schannel uses raw-dylib imports, which on windows-gnu need `dlltool` plus GNU `as`. Lift the pins when building with MSVC.

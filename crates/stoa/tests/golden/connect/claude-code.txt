@@ -1,0 +1,15 @@
+Add Stoa to Claude Code:
+
+  claude mcp add --transport http stoa https://stoa.example.test/mcp
+
+Then run /mcp inside Claude Code, pick stoa and sign in.
+
+With a static key instead of OAuth:
+
+  claude mcp add --transport http stoa https://stoa.example.test/mcp --header "Authorization: Bearer <KEY>"
+
+Sign-in is OAuth 2.1 with PKCE (S256) and dynamic client registration; the client discovers everything from the resource URL.
+  authorization endpoint: https://stoa.example.test/authorize
+  token endpoint:         https://stoa.example.test/token
+  registration endpoint:  https://stoa.example.test/register
+Scopes offered: opencode.use opencode.admin knock.send

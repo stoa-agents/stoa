@@ -1,0 +1,161 @@
+name: Release
+# A version tag (v1.2.3, v1.2.3-rc1) builds the image and the release binaries,
+# writes SHA-256 checksums, publishes the image to GHCR under the repository
+# owner and creates a GitHub release whose notes are the merged-change titles
+# since the previous tag.
+# Every other trigger is a dry run: the same build, probes, checksums and notes,
+# uploaded as workflow artifacts, with nothing published. A manual run
+# (workflow_dispatch) and a pull request that touches this file are dry runs.
+on:
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+  pull_request:
+    branches: [staging]
+    paths:
+      - '.github/workflows/release.yml'
+permissions:
+  contents: read
+concurrency:
+  group: stoa-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Version, image name and guards
+        run: |
+          set -euo pipefail
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          if [ "$PUBLISH" = true ]; then
+            version="${GITHUB_REF_NAME#v}"
+            crate="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/stoa/Cargo.toml | head -1)"
+            core="${version%%-*}"
+            [ "$core" = "$crate" ] || { echo "tag $GITHUB_REF_NAME does not match the crate version $crate" >&2; exit 1; }
+            # Releases come from main only.
+            git fetch --quiet origin main
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_SHA is not on main" >&2; exit 1; }
+          else
+            version="0.0.0-dryrun.${GITHUB_SHA::7}"
+          fi
+          {
+            echo "VERSION=$version"
+            echo "IMAGE=ghcr.io/$owner/stoa:$version"
+          } >> "$GITHUB_ENV"
+          echo "version $version, publish=$PUBLISH"
+      - name: Build and probe the image
+        run: |
+          bash scripts/image.sh "$IMAGE"
+          bash scripts/probe-knock-image.sh "$IMAGE"
+          bash scripts/probe-openbot-image.sh "$IMAGE"
+          bash scripts/probe-peer-image.sh "$IMAGE"
+      - name: Release binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist out
+          # stoa: the static binary that is inside the image, so image and download agree.
+          id="$(docker create "$IMAGE")"
+          docker cp "$id:/usr/local/bin/stoa" out/stoa
+          docker rm "$id" >/dev/null
+          # knockd: built in the same toolchain image the verification uses (links the system OpenSSL).
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/src/out/target docker.io/library/rust:1.89-slim-bookworm bash -c '
+            set -euo pipefail
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config libssl-dev
+            cargo build --release --locked -p knockd'
+          cp out/target/release/knockd out/knockd
+          sudo chown -R "$(id -u):$(id -g)" out
+          for bin in stoa knockd; do
+            tar -C out -czf "dist/$bin-$VERSION-x86_64-linux.tar.gz" "$bin"
+          done
+          cp LICENSE dist/LICENSE
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - name: Release notes from merged change titles
+        run: |
+          set -euo pipefail
+          prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${GITHUB_SHA}^" 2>/dev/null || true)"
+          if [ "$PUBLISH" = true ]; then prev="$(git tag --list 'v[0-9]*' --sort=-v:refname | grep -vx "$GITHUB_REF_NAME" | head -1 || true)"; fi
+          range="${prev:+$prev..}$GITHUB_SHA"
+          {
+            echo "## Changes${prev:+ since $prev}"
+            echo
+            git log --first-parent --no-merges --format='- %s' "$range" | grep -v '^- Initial import$' || true
+            echo
+            echo "## Image"
+            echo
+            echo "\`${IMAGE}\`"
+            echo
+            echo "Verify the downloads with \`sha256sum -c SHA256SUMS\`."
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+      - name: Save the image
+        run: |
+          mkdir -p image
+          docker save "$IMAGE" | gzip > image/stoa-image.tar.gz
+          ls -lh image
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: ${{ env.PUBLISH == 'true' && 7 || 3 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image
+          path: image/stoa-image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-image
+          path: image
+      - name: Publish the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/$owner/stoa:$version"
+          docker load < image/stoa-image.tar.gz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "refusing to overwrite existing immutable tag $image" >&2
+            exit 1
+          fi
+          docker push "$image"
+          case "$version" in
+            *-*) ;;
+            *) docker tag "$image" "ghcr.io/$owner/stoa:latest" && docker push "ghcr.io/$owner/stoa:latest" ;;
+          esac
+          echo "published $(docker inspect --format='{{index .RepoDigests 0}}' "$image")"
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file dist/RELEASE_NOTES.md "${flags[@]}" \
+            dist/*.tar.gz dist/SHA256SUMS dist/LICENSE

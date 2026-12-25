@@ -1,0 +1,29 @@
+[package]
+name = "knockd"
+version = "0.1.0"
+edition = "2021"
+description = "Sidecar that receives stoa knock events (MCP Events webhook delivery) and wakes a waiting agent"
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+
+sha2 = "0.10"
+stoa-wire = { path = "../stoa-wire" }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+# native-tls = Windows SChannel / macOS Security.framework: no C toolchain
+# needed on Windows (rustls' default `ring` backend would need one).
+ureq = { version = "2.12", default-features = false, features = ["json", "native-tls"] }
+# Pinned: native-tls >=0.2.15 pulls schannel >=0.1.28 -> windows-sys 0.61 ->
+# windows-link (raw-dylib), which on windows-gnu needs dlltool + a GNU `as`
+# (not installed). schannel 0.1.27 uses windows-targets 0.52 prebuilt import libs.
+native-tls = "=0.2.14"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+schannel = "=0.1.27"

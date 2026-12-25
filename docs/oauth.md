@@ -1,0 +1,74 @@
+# OAuth and identity providers
+
+Stoa is an OAuth 2.1 resource server plus an authorization facade in front of
+one upstream identity provider. Scopes, endpoints and variables are in the
+generated [reference](reference.md); `stoa connect <client>` prints what a client
+needs. This page is only the reasoning and the parts of the IdP setup the code
+cannot describe.
+
+## Why a facade
+
+MCP clients need dynamic client registration and bring their own redirect
+URIs. Authentik cannot do anonymous DCR or RFC 8707 resource audiences, and
+its provider is best locked to a single callback. So Stoa serves the MCP-facing
+OAuth endpoints (metadata, `/register`, `/authorize`, `/token`, `/revoke`) and
+talks to the IdP with one dedicated public PKCE client whose only redirect URI
+is `$STOA_BASE_URL/auth/callback`. Downstream access tokens are short-lived JWTs
+issued by Stoa; the upstream token is never forwarded.
+
+## Authentik setup
+
+- A dedicated application/provider (slug `stoa`): public client,
+  authorization-code and refresh grants, PKCE, explicit consent.
+- One strict redirect URI: `https://<your-host>/auth/callback`.
+- An RSA signing key selected on the provider (otherwise the JWKS is empty).
+- Do not enable DCR on it and do not share the provider with another app.
+- Set `STOA_UPSTREAM_ISSUER` and `STOA_UPSTREAM_CLIENT_ID`.
+
+### Scope mappings
+
+Create one scope mapping per scope you want to grant, named after the scope,
+whose expression emits a boolean claim from group membership, then bind the
+application to the intended groups. The claim name is the scope with dots
+replaced by underscores (`knock.send` becomes `knock_send`). Include `openid`
+and `offline_access`.
+
+When these claims are present they are authoritative; the scope string alone
+never grants a scope. `approvals.answer` is mapped only for the owner's own
+client or group, because it is the human-only scope. Add the scopes clients
+should request to `STOA_UPSTREAM_SCOPES`: the default asks only for the
+OpenCode scopes, because requesting a scope the IdP does not define can fail the
+whole authorize request. Check a real token before go-live: issuer (trailing
+slash), `aud`, `scope` and the claims.
+
+## Local sign-in
+
+`STOA_LOCAL_AUTH_ENABLED=true` serves the same OAuth flow with a local
+username/password form instead of an IdP redirect (accounts in SQLite,
+Argon2id). Put it behind a TLS proxy and list that proxy in
+`STOA_TRUSTED_PROXIES`; HTTPS is required except for direct loopback use.
+
+## Machine access
+
+In order of preference: trusted-issuer JWTs (`STOA_TRUSTED_ISSUERS`),
+provisioned machine clients (used with `client_credentials`), and static bearer
+keys.
+
+Static keys, machine clients and the allowed OAuth redirect patterns are
+database state, managed at runtime with the `admin.*` tools (scope
+`stoa.admin`) and effective on the next request, with no restart. A key or
+secret is shown once at creation and only its SHA-256 is stored. Machine-client
+access tokens already issued remain valid until they expire.
+
+`static-keys.json`, `machine-clients.json` and `STOA_ALLOWED_CLIENT_REDIRECTS`
+(or the built-in defaults) only seed an empty registry, once per kind. After
+that the database wins: deleting every row does not re-seed, and later edits to
+the files or env are ignored. An existing install keeps its stored redirect
+allowlist, so a newly built-in callback is added with
+`admin.add_redirect_pattern`.
+
+To bootstrap the first admin, or to recover after losing every admin key, run
+`stoa admin-key-add` on the host that owns `STOA_DATA_DIR`. It works directly on
+the database, so a running server accepts the key on its next request. The key
+is read from stdin only; Stoa never generates, prints or stores it in the clear.
+After that, manage everything with the `admin.*` tools.

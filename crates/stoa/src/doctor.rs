@@ -1,0 +1,562 @@
+//! `stoa doctor`: probe an installation and say what is wrong.
+//!
+//! Each probe has a stable id and a one-line remedy. Output is human text by
+//! default and JSON with `--json`; the exit code is 1 if any probe fails
+//! (warnings and skips pass).
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::auth::{SCOPE_STOA_ADMIN, SURFACE_SCOPES, tool_scope};
+use crate::config::Config;
+use crate::db::Db;
+use crate::registry::{self, RegistryKind};
+use crate::{oauth, reference};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::Warn => "warn",
+            Status::Fail => "fail",
+            Status::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub id: &'static str,
+    pub status: Status,
+    pub detail: String,
+    pub remedy: &'static str,
+}
+
+/// Probe ids in run order, each with its one-line remedy. These ids are a
+/// public contract: docs/troubleshooting.md refers to them and a test checks
+/// that every referenced id exists.
+pub const PROBES: &[(&str, &str)] = &[
+    (
+        "config",
+        "Fix the variable named in the message; stoa reference lists every variable and default.",
+    ),
+    (
+        "schema",
+        "A newer database needs a newer stoa (or a backup made by this version); an older one migrates forward on the next start.",
+    ),
+    (
+        "database",
+        "Make STOA_DATA_DIR a directory the server user can create files in and write to.",
+    ),
+    (
+        "base_url",
+        "Set STOA_BASE_URL to the public https URL clients use (claude.ai and ChatGPT cannot reach plain http or a private address).",
+    ),
+    (
+        "host_allowlist",
+        "Add the host of STOA_BASE_URL to STOA_ALLOWED_HOSTS.",
+    ),
+    (
+        "issuer",
+        "Check STOA_UPSTREAM_ISSUER or STOA_TRUSTED_ISSUERS: the issuer must serve /.well-known/openid-configuration to this host.",
+    ),
+    (
+        "callback_ranges",
+        "Add private ranges with admin.add_callback_range if subscribers sit on a LAN or tailnet.",
+    ),
+    (
+        "modules",
+        "Enable a module with admin.set_module or from the admin UI.",
+    ),
+    (
+        "scopes",
+        "Request only scopes this build offers (stoa reference lists them) in STOA_UPSTREAM_SCOPES.",
+    ),
+    (
+        "admin_access",
+        "Create an admin key: printf %s \"$KEY\" | stoa admin-key-add --name root.",
+    ),
+    (
+        "auth",
+        "Set STOA_UPSTREAM_ISSUER or STOA_LOCAL_AUTH_ENABLED, or provision keys, so clients can authenticate.",
+    ),
+];
+
+fn remedy(id: &str) -> &'static str {
+    PROBES
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, r)| *r)
+        .unwrap_or("")
+}
+
+fn result(id: &'static str, status: Status, detail: impl Into<String>) -> ProbeResult {
+    ProbeResult {
+        id,
+        status,
+        detail: detail.into(),
+        remedy: remedy(id),
+    }
+}
+
+#[derive(Debug)]
+pub struct Report {
+    pub probes: Vec<ProbeResult>,
+}
+
+impl Report {
+    pub fn ok(&self) -> bool {
+        self.probes.iter().all(|p| p.status != Status::Fail)
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        if self.ok() { 0 } else { 1 }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ok": self.ok(),
+            "probes": self.probes.iter().map(|p| json!({
+                "id": p.id,
+                "status": p.status.as_str(),
+                "detail": p.detail,
+                "remedy": p.remedy,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for p in &self.probes {
+            let tag = match p.status {
+                Status::Ok => " ok ",
+                Status::Warn => "warn",
+                Status::Fail => "FAIL",
+                Status::Skip => "skip",
+            };
+            out.push_str(&format!("[{tag}] {:<16} {}\n", p.id, p.detail));
+            if matches!(p.status, Status::Warn | Status::Fail) {
+                out.push_str(&format!("       fix: {}\n", p.remedy));
+            }
+        }
+        out.push_str(if self.ok() {
+            "\nAll probes passed.\n"
+        } else {
+            "\nSome probes failed.\n"
+        });
+        out
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+async fn probe_issuer(client: &reqwest::Client, issuer: &str) -> Result<(), String> {
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{issuer}: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "{issuer}: discovery answered HTTP {}",
+            resp.status()
+        ));
+    }
+    let doc: Value = resp
+        .json()
+        .await
+        .map_err(|_| format!("{issuer}: discovery is not JSON"))?;
+    if doc.get("issuer").and_then(|v| v.as_str()).is_none() {
+        return Err(format!("{issuer}: discovery has no issuer"));
+    }
+    Ok(())
+}
+
+/// Run every probe against the configuration read through `lookup`.
+pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
+    let mut probes = Vec::new();
+    let config = match Config::from_lookup(lookup) {
+        Ok(c) => {
+            probes.push(result("config", Status::Ok, "configuration is valid"));
+            c
+        }
+        Err(e) => {
+            probes.push(result("config", Status::Fail, e.to_string()));
+            for (id, _) in PROBES.iter().skip(1) {
+                probes.push(result(id, Status::Skip, "configuration is invalid"));
+            }
+            return Report { probes };
+        }
+    };
+
+    // schema: read-only look at the recorded version, before anything opens
+    // (and so migrates) the database.
+    let schema_blocks_open = match crate::db::schema_status(&config.db_path()) {
+        Ok(None) => {
+            probes.push(result(
+                "schema",
+                Status::Ok,
+                format!(
+                    "no database yet; it starts at schema {}",
+                    crate::db::SCHEMA_VERSION
+                ),
+            ));
+            false
+        }
+        Ok(Some(s)) if s.is_newer() => {
+            probes.push(result(
+                "schema",
+                Status::Fail,
+                format!(
+                    "database is at schema {}, this build supports up to {}",
+                    s.current, s.required
+                ),
+            ));
+            true
+        }
+        Ok(Some(s)) if !s.pending.is_empty() => {
+            probes.push(result(
+                "schema",
+                Status::Warn,
+                format!(
+                    "database is at schema {}, this build needs {}; the next start applies: {}",
+                    s.current,
+                    s.required,
+                    s.pending
+                        .iter()
+                        .map(|(v, n)| format!("{v} {n}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            ));
+            true
+        }
+        Ok(Some(s)) => {
+            probes.push(result(
+                "schema",
+                Status::Ok,
+                format!("database is at schema {} (current)", s.current),
+            ));
+            false
+        }
+        Err(e) => {
+            probes.push(result("schema", Status::Fail, e.to_string()));
+            true
+        }
+    };
+
+    // database: the data directory and file must be writable by this user.
+    // Skipped when the schema probe already found a reason not to open it
+    // (opening migrates, and doctor changes nothing).
+    let opened = if schema_blocks_open {
+        None
+    } else {
+        Some(
+            std::fs::create_dir_all(&config.data_dir)
+                .map_err(anyhow::Error::from)
+                .and_then(|_| Db::open(&config.db_path()))
+                .and_then(|db| db.check_writable().map(|_| db)),
+        )
+    };
+    let db = match opened {
+        None => {
+            probes.push(result(
+                "database",
+                Status::Skip,
+                "not opened: see the schema probe",
+            ));
+            None
+        }
+        Some(Ok(db)) => {
+            probes.push(result(
+                "database",
+                Status::Ok,
+                format!("{} is writable", config.db_path().display()),
+            ));
+            Some(db)
+        }
+        Some(Err(e)) => {
+            probes.push(result(
+                "database",
+                Status::Fail,
+                format!("{}: {e}", config.db_path().display()),
+            ));
+            None
+        }
+    };
+
+    // base_url
+    let base = url::Url::parse(&config.base_url).ok();
+    let base_host = base.as_ref().and_then(|u| u.host_str()).unwrap_or("");
+    probes.push(match &base {
+        None => result(
+            "base_url",
+            Status::Fail,
+            format!("{} is not a URL", config.base_url),
+        ),
+        Some(u) if u.scheme() != "https" && !is_loopback(base_host) => result(
+            "base_url",
+            Status::Warn,
+            format!("{} is plain http on a non-loopback host", config.base_url),
+        ),
+        Some(_) => result("base_url", Status::Ok, config.base_url.clone()),
+    });
+
+    // host_allowlist
+    probes.push(if config.allowed_hosts.iter().any(|h| h == base_host) {
+        result(
+            "host_allowlist",
+            Status::Ok,
+            format!("{base_host} is allowed (hosts: {})", config.allowed_hosts.join(", ")),
+        )
+    } else {
+        result(
+            "host_allowlist",
+            Status::Fail,
+            format!(
+                "host {base_host} of STOA_BASE_URL is not in the allowlist ({}); /mcp would answer 403",
+                config.allowed_hosts.join(", ")
+            ),
+        )
+    });
+
+    // issuer
+    let mut issuers: Vec<String> = Vec::new();
+    if let Some(i) = &config.upstream_issuer {
+        issuers.push(i.clone());
+    }
+    issuers.extend(config.trusted_issuers.iter().map(|t| t.issuer.clone()));
+    probes.push(if issuers.is_empty() {
+        result(
+            "issuer",
+            Status::Skip,
+            "no upstream or trusted issuer configured",
+        )
+    } else {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build();
+        match client {
+            Err(e) => result("issuer", Status::Fail, e.to_string()),
+            Ok(client) => {
+                let mut failures = Vec::new();
+                for issuer in &issuers {
+                    if let Err(e) = probe_issuer(&client, issuer).await {
+                        failures.push(e);
+                    }
+                }
+                if failures.is_empty() {
+                    result(
+                        "issuer",
+                        Status::Ok,
+                        format!("reachable: {}", issuers.join(", ")),
+                    )
+                } else {
+                    result("issuer", Status::Fail, failures.join("; "))
+                }
+            }
+        }
+    });
+
+    // callback_ranges, modules, admin_access need the database.
+    match &db {
+        Some(db) => {
+            // Settings seed once from the environment, so a fresh database has
+            // not seen STOA_ALLOWED_CALLBACK_RANGES yet: show the effective set.
+            let mut ranges: Vec<String> = db
+                .active_callback_ranges()
+                .iter()
+                .map(|c| c.to_string())
+                .collect();
+            if ranges.is_empty() {
+                ranges.extend(config.allowed_callback_ranges.iter().cloned());
+            }
+            probes.push(result(
+                "callback_ranges",
+                Status::Ok,
+                if ranges.is_empty() {
+                    "strict: public https and same-host loopback only".to_string()
+                } else {
+                    format!(
+                        "public https, same-host loopback, plus {}",
+                        ranges.join(", ")
+                    )
+                },
+            ));
+            let disabled = db.disabled_modules();
+            let enabled: Vec<&str> = registry::MODULES
+                .iter()
+                .copied()
+                .filter(|m| !disabled.contains(m))
+                .collect();
+            probes.push(if enabled.is_empty() {
+                result("modules", Status::Warn, "every module is disabled")
+            } else {
+                result(
+                    "modules",
+                    Status::Ok,
+                    format!(
+                        "enabled: {}{}",
+                        enabled.join(", "),
+                        if disabled.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; disabled: {}", disabled.join(", "))
+                        }
+                    ),
+                )
+            });
+        }
+        None => {
+            probes.push(result(
+                "callback_ranges",
+                Status::Skip,
+                "database unavailable",
+            ));
+            probes.push(result("modules", Status::Skip, "database unavailable"));
+        }
+    }
+
+    // scopes: the scope table must agree with itself and with the request.
+    probes.push(match reference::all_tools() {
+        Err(e) => result(
+            "scopes",
+            Status::Fail,
+            format!("cannot build the tool catalog: {e}"),
+        ),
+        Ok(tools) => {
+            let mut problems: Vec<String> = Vec::new();
+            for t in &tools {
+                if let Some((scope, _)) = tool_scope(&t.name)
+                    && !SURFACE_SCOPES.contains(&scope)
+                {
+                    problems.push(format!("tool {} needs unknown scope {scope}", t.name));
+                }
+            }
+            for s in oauth::facade_scopes() {
+                if !SURFACE_SCOPES.contains(&s) {
+                    problems.push(format!("facade offers unknown scope {s}"));
+                }
+            }
+            if !problems.is_empty() {
+                result("scopes", Status::Fail, problems.join("; "))
+            } else {
+                let offered = oauth::facade_scopes();
+                let unknown: Vec<&str> = config
+                    .upstream_scopes
+                    .split_whitespace()
+                    .filter(|s| !offered.contains(s) && !matches!(*s, "openid" | "offline_access"))
+                    .collect();
+                if unknown.is_empty() {
+                    result(
+                        "scopes",
+                        Status::Ok,
+                        format!(
+                            "{} tools map to {} known scopes",
+                            tools.len(),
+                            SURFACE_SCOPES.len()
+                        ),
+                    )
+                } else {
+                    result(
+                        "scopes",
+                        Status::Warn,
+                        format!(
+                            "STOA_UPSTREAM_SCOPES requests scopes this build does not offer: {}",
+                            unknown.join(", ")
+                        ),
+                    )
+                }
+            }
+        }
+    });
+
+    // admin_access
+    probes.push(match &db {
+        None => result("admin_access", Status::Skip, "database unavailable"),
+        Some(db) => {
+            let keys = db.registry_list(RegistryKind::StaticKey).unwrap_or_default();
+            let active_admin = keys.iter().any(|k| {
+                !k["disabled"].as_bool().unwrap_or(false)
+                    && k["scopes"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|s| s == SCOPE_STOA_ADMIN))
+            });
+            if active_admin {
+                result("admin_access", Status::Ok, "an active static key holds stoa.admin")
+            } else {
+                result(
+                    "admin_access",
+                    Status::Warn,
+                    "no active static key holds stoa.admin (IdP and local-account admins are not counted)",
+                )
+            }
+        }
+    });
+
+    // auth
+    probes.push(if config.auth_disabled {
+        result(
+            "auth",
+            Status::Warn,
+            "authentication is disabled (loopback development mode)",
+        )
+    } else if config.facade_enabled() {
+        result(
+            "auth",
+            Status::Ok,
+            if config.local_auth_enabled {
+                "OAuth facade with local sign-in"
+            } else {
+                "OAuth facade in front of the upstream issuer"
+            },
+        )
+    } else if !config.trusted_issuers.is_empty() {
+        result(
+            "auth",
+            Status::Ok,
+            "trusted-issuer JWTs and registered keys",
+        )
+    } else {
+        // Static keys and machine clients are the only way in; that is valid.
+        let has_keys = db
+            .as_ref()
+            .and_then(|d| d.active_static_keys().ok())
+            .is_some_and(|k| !k.is_empty());
+        if has_keys {
+            result(
+                "auth",
+                Status::Ok,
+                "registered static keys (no OAuth facade: clients must send a bearer key)",
+            )
+        } else {
+            result(
+                "auth",
+                Status::Warn,
+                "no OAuth facade, no trusted issuer and no static key: nobody can authenticate",
+            )
+        }
+    });
+
+    debug_assert_eq!(
+        probes.iter().map(|p| p.id).collect::<Vec<_>>(),
+        PROBES.iter().map(|(i, _)| *i).collect::<Vec<_>>()
+    );
+    Report { probes }
+}

@@ -1,0 +1,13 @@
+In claude.ai add a custom connector with this URL and leave the client id and secret empty:
+
+  https://stoa.example.test/mcp
+
+Sign-in is OAuth 2.1 with PKCE (S256) and dynamic client registration; the client discovers everything from the resource URL.
+  authorization endpoint: https://stoa.example.test/authorize
+  token endpoint:         https://stoa.example.test/token
+  registration endpoint:  https://stoa.example.test/register
+Scopes offered: opencode.use opencode.admin knock.send
+
+The OAuth callback claude.ai uses must be in the redirect allowlist:
+  https://claude.ai/api/mcp/auth_callback
+Fresh installs include it; an older install adds it with the admin tool admin.add_redirect_pattern.

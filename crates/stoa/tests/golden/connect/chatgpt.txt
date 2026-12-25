@@ -1,0 +1,14 @@
+In ChatGPT add a custom MCP connector with this server URL and OAuth authentication:
+
+  https://stoa.example.test/mcp
+
+Sign-in is OAuth 2.1 with PKCE (S256) and dynamic client registration; the client discovers everything from the resource URL.
+  authorization endpoint: https://stoa.example.test/authorize
+  token endpoint:         https://stoa.example.test/token
+  registration endpoint:  https://stoa.example.test/register
+Scopes offered: opencode.use opencode.admin knock.send
+
+The OAuth callbacks ChatGPT uses must be in the redirect allowlist:
+  https://chatgpt.com/connector_platform_oauth_redirect
+  https://chatgpt.com/connector/oauth/*
+Fresh installs include them; an older install adds them with the admin tool admin.add_redirect_pattern.

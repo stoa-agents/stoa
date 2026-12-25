@@ -1,0 +1,730 @@
+//! The admin UI and runtime module enablement. Each test maps to a claim in
+//! docs/security.md.
+#![cfg(feature = "knock")]
+mod common;
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use stoa::config::Config;
+use stoa::{AppState, build_router};
+
+const ROOT: &str = "root-key-0123456789abcdef"; // stoa.admin only
+const AGENT: &str = "agent-key-0123456789abcdef"; // opencode.use
+const KNOCKER: &str = "knock-key-0123456789abcdef"; // knock.send
+const MODULES: &str = "modules-key-0123456789abcd"; // module admins, not stoa.admin
+
+fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+struct Harness {
+    base: String,
+    client: reqwest::Client,
+    dir: PathBuf,
+}
+
+async fn spawn() -> Harness {
+    let dir = std::env::temp_dir().join(format!("stoa-admin-ui-{}", common::rand_suffix()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("secrets")).unwrap();
+    let keys = json!([
+        {"name": "root", "key_sha256": sha256_hex(ROOT), "scopes": ["stoa.admin"]},
+        {"name": "agent", "key_sha256": sha256_hex(AGENT), "scopes": ["opencode.use"]},
+        {"name": "knocker", "key_sha256": sha256_hex(KNOCKER), "scopes": ["knock.send"]},
+        {"name": "modules", "key_sha256": sha256_hex(MODULES),
+         "scopes": ["opencode.admin", "knock.admin", "openbot.admin", "instabox.admin", "krino.admin"]},
+    ]);
+    std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let config = Config {
+        data_dir: dir.join("data"),
+        secrets_dir: Some(dir.join("secrets")),
+        static_keys_file: Some(dir.join("secrets/static-keys.json")),
+        base_url: base.clone(),
+        resource_url: format!("{base}/mcp"),
+        auth_disabled: false,
+        allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
+        ..Config::default()
+    };
+    let router = build_router(AppState::new(config).unwrap());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    Harness {
+        base,
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        dir,
+    }
+}
+
+/// A browser session: the cookie and the CSRF token read from a page.
+struct Browser {
+    cookie: String,
+}
+
+impl Harness {
+    async fn rpc(&self, key: &str, method: &str, params: Value) -> (u16, Value) {
+        let resp = self
+            .client
+            .post(format!("{}/mcp", self.base))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", format!("Bearer {key}"))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(json!({"raw": text})),
+        )
+    }
+    async fn tool(&self, key: &str, name: &str, args: Value) -> (u16, Value) {
+        self.rpc(key, "tools/call", json!({"name": name, "arguments": args}))
+            .await
+    }
+    async fn names(&self, key: &str) -> Vec<String> {
+        let (_, v) = self.rpc(key, "tools/list", json!({})).await;
+        v.pointer("/result/tools")
+            .and_then(|t| t.as_array())
+            .unwrap_or(&vec![])
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect()
+    }
+
+    async fn login_raw(&self, credential: &str, origin: Option<&str>) -> reqwest::Response {
+        let mut req = self
+            .client
+            .post(format!("{}/admin/login", self.base))
+            .form(&[("credential", credential)]);
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        req.send().await.unwrap()
+    }
+
+    async fn login(&self, credential: &str) -> Browser {
+        let resp = self.login_raw(credential, Some(&self.base)).await;
+        assert_eq!(resp.status().as_u16(), 303, "sign-in failed");
+        let set = resp
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+            "{set}"
+        );
+        Browser {
+            cookie: set.split(';').next().unwrap().to_string(),
+        }
+    }
+
+    async fn get(&self, b: Option<&Browser>, path: &str) -> (u16, Option<String>, String) {
+        let mut req = self.client.get(format!("{}{path}", self.base));
+        if let Some(b) = b {
+            req = req.header("cookie", &b.cookie);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        let loc = resp
+            .headers()
+            .get("location")
+            .map(|v| v.to_str().unwrap().to_string());
+        (status, loc, resp.text().await.unwrap())
+    }
+
+    async fn csrf(&self, b: &Browser) -> String {
+        let (_, _, html) = self.get(Some(b), "/admin").await;
+        hidden(&html, "csrf")
+    }
+
+    /// POST /admin/act; returns status, location and body.
+    async fn act(
+        &self,
+        b: &Browser,
+        origin: Option<&str>,
+        csrf: &str,
+        fields: &[(&str, &str)],
+    ) -> (u16, Option<String>, String) {
+        let mut form: Vec<(&str, &str)> = vec![("csrf", csrf)];
+        form.extend_from_slice(fields);
+        let mut req = self
+            .client
+            .post(format!("{}/admin/act", self.base))
+            .header("cookie", &b.cookie)
+            .form(&form);
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        let loc = resp
+            .headers()
+            .get("location")
+            .map(|v| v.to_str().unwrap().to_string());
+        (status, loc, resp.text().await.unwrap())
+    }
+}
+
+fn hidden(html: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = html.find(&marker).expect("hidden field") + marker.len();
+    html[start..start + html[start..].find('"').unwrap()].to_string()
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn admin_pages_refuse_without_a_session() {
+    let h = spawn().await;
+    for path in ["/admin", "/admin/registries"] {
+        let (status, loc, body) = h.get(None, path).await;
+        assert_eq!(status, 303, "{path}");
+        assert_eq!(loc.as_deref(), Some("/admin/login"));
+        assert!(!body.contains("Static keys"), "{path} leaked content");
+    }
+    // A forged or stale cookie is no session.
+    let forged = Browser {
+        cookie: "stoa_admin_session=nope".into(),
+    };
+    assert_eq!(h.get(Some(&forged), "/admin").await.0, 303);
+    // Mutations: no session, no change.
+    let (status, ..) = h
+        .act(
+            &forged,
+            Some(&h.base),
+            "x",
+            &[
+                ("action", "set_module"),
+                ("name", "knock"),
+                ("enabled", "false"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 401);
+    assert!(
+        h.names(KNOCKER)
+            .await
+            .iter()
+            .any(|n| n.starts_with("knock."))
+    );
+    // A bearer token is not accepted as a session on admin routes.
+    let resp = h
+        .client
+        .get(format!("{}/admin", h.base))
+        .header("authorization", format!("Bearer {ROOT}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+}
+
+#[tokio::test]
+async fn sign_in_requires_stoa_admin() {
+    let h = spawn().await;
+    // Wrong scope (every other admin scope included), and unknown credentials.
+    for key in [AGENT, KNOCKER, MODULES] {
+        let resp = h.login_raw(key, Some(&h.base)).await;
+        assert_eq!(resp.status().as_u16(), 403, "{key}");
+        assert!(
+            resp.headers().get("set-cookie").is_none(),
+            "{key} got a session"
+        );
+    }
+    let resp = h.login_raw("not-a-credential", Some(&h.base)).await;
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(resp.headers().get("set-cookie").is_none());
+    // The admin scope signs in and both pages render.
+    let b = h.login(ROOT).await;
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 200);
+    assert_eq!(h.get(Some(&b), "/admin/registries").await.0, 200);
+    // Signing out ends the session.
+    let csrf = h.csrf(&b).await;
+    let resp = h
+        .client
+        .post(format!("{}/admin/logout", h.base))
+        .header("cookie", &b.cookie)
+        .header("origin", &h.base)
+        .form(&[("csrf", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 303);
+}
+
+#[tokio::test]
+async fn session_ends_when_its_key_is_disabled() {
+    let h = spawn().await;
+    let (_, v) = h
+        .tool(
+            ROOT,
+            "admin.create_static_key",
+            json!({"name": "second-admin", "scopes": ["stoa.admin"]}),
+        )
+        .await;
+    let key = v
+        .pointer("/result/structuredContent/key")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b = h.login(&key).await;
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 200);
+    h.tool(
+        ROOT,
+        "admin.set_disabled",
+        json!({"kind": "static_key", "id": "second-admin", "disabled": true}),
+    )
+    .await;
+    assert_eq!(
+        h.get(Some(&b), "/admin").await.0,
+        303,
+        "disabled key keeps no session"
+    );
+}
+
+#[tokio::test]
+async fn mutations_need_same_origin_and_the_csrf_token() {
+    let h = spawn().await;
+    let b = h.login(ROOT).await;
+    let csrf = h.csrf(&b).await;
+    let off = [
+        ("action", "set_module"),
+        ("name", "knock"),
+        ("enabled", "false"),
+    ];
+    for (origin, token, label) in [
+        (None, csrf.as_str(), "no Origin"),
+        (
+            Some("https://evil.example"),
+            csrf.as_str(),
+            "foreign Origin",
+        ),
+        (Some(h.base.as_str()), "wrong-token", "wrong csrf"),
+        (Some(h.base.as_str()), "", "empty csrf"),
+    ] {
+        let (status, ..) = h.act(&b, origin, token, &off).await;
+        assert_eq!(status, 403, "{label}");
+        assert!(
+            h.names(KNOCKER)
+                .await
+                .iter()
+                .any(|n| n.starts_with("knock.")),
+            "{label} changed state"
+        );
+    }
+    // Sign-in is same-origin too: another site cannot sign a browser in.
+    for origin in [None, Some("https://evil.example")] {
+        let resp = h.login_raw(ROOT, origin).await;
+        assert_eq!(resp.status().as_u16(), 403);
+        assert!(resp.headers().get("set-cookie").is_none());
+    }
+    // The real thing works.
+    let (status, ..) = h.act(&b, Some(&h.base), &csrf, &off).await;
+    assert_eq!(status, 303);
+    assert!(
+        !h.names(KNOCKER)
+            .await
+            .iter()
+            .any(|n| n.starts_with("knock."))
+    );
+    // Pages carry no script and load nothing from elsewhere.
+    for path in ["/admin", "/admin/registries"] {
+        let (_, _, html) = h.get(Some(&b), path).await;
+        let lower = html.to_lowercase();
+        for bad in [
+            "<script", "<link", "<img", "<iframe", " src=", "@import", "url(",
+        ] {
+            assert!(!lower.contains(bad), "{path} contains {bad}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn secrets_are_never_rendered_and_one_time_values_show_once() {
+    let h = spawn().await;
+    let b = h.login(ROOT).await;
+    let csrf = h.csrf(&b).await;
+
+    let (status, _, body) = h
+        .act(
+            &b,
+            Some(&h.base),
+            &csrf,
+            &[
+                ("action", "create_static_key"),
+                ("name", "ui-made"),
+                ("scopes", "opencode.use"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200);
+    let key = body
+        .split("<code>")
+        .nth(1)
+        .and_then(|s| s.split("</code>").next())
+        .unwrap()
+        .to_string();
+    assert!(key.starts_with("stoa_k_"), "{body}");
+    assert!(body.contains("only its hash is kept"));
+    assert!(!h.names(&key).await.is_empty(), "the shown key works");
+
+    let (status, _, body) = h
+        .act(
+            &b,
+            Some(&h.base),
+            &csrf,
+            &[("action", "create_machine_client"), ("name", "ui-client")],
+        )
+        .await;
+    assert_eq!(status, 200);
+    let secret = body
+        .split("<code>")
+        .nth(1)
+        .and_then(|s| s.split("</code>").next())
+        .unwrap()
+        .to_string();
+    assert!(secret.starts_with("stoa_s_"));
+
+    // Afterwards neither value, nor any hash or the sign-in credential, appears.
+    for path in ["/admin", "/admin/registries"] {
+        let (_, _, html) = h.get(Some(&b), path).await;
+        for (what, forbidden) in [
+            ("new key", key.clone()),
+            ("new key hash", sha256_hex(&key)),
+            ("machine secret", secret.clone()),
+            ("machine secret hash", sha256_hex(&secret)),
+            ("root key", ROOT.to_string()),
+            ("root key hash", sha256_hex(ROOT)),
+        ] {
+            assert!(!html.contains(&forbidden), "{path} renders the {what}");
+        }
+    }
+    let (_, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert!(html.contains("ui-made") && html.contains("ui-client"));
+
+    // A duplicate is refused and reveals nothing.
+    let (status, loc, body) = h
+        .act(
+            &b,
+            Some(&h.base),
+            &csrf,
+            &[("action", "create_static_key"), ("name", "ui-made")],
+        )
+        .await;
+    assert_eq!((status, loc.as_deref()), (303, Some("/admin/registries")));
+    assert!(!body.contains("stoa_k_"));
+}
+
+#[tokio::test]
+async fn ui_changes_use_the_registry_paths_of_the_admin_tools() {
+    let h = spawn().await;
+    let b = h.login(ROOT).await;
+    let csrf = h.csrf(&b).await;
+    let post = |fields: Vec<(&'static str, &'static str)>| {
+        let (h, b, csrf) = (&h, &b, csrf.clone());
+        async move { h.act(b, Some(&h.base), &csrf, &fields).await }
+    };
+    post(vec![
+        ("action", "add_redirect_pattern"),
+        ("value", "https://app.example.test/cb"),
+    ])
+    .await;
+    post(vec![
+        ("action", "add_callback_range"),
+        ("value", "192.168.7.0/24"),
+    ])
+    .await;
+    // Validation is the tools' validation: floor ranges are refused.
+    post(vec![
+        ("action", "add_callback_range"),
+        ("value", "169.254.0.0/16"),
+    ])
+    .await;
+    post(vec![
+        ("action", "set_setting"),
+        ("name", "openbot_api_url"),
+        ("value", "https://api.example.test"),
+    ])
+    .await;
+    let (_, v) = h
+        .tool(ROOT, "admin.list", json!({"kind": "callback_range"}))
+        .await;
+    let ids: Vec<_> = v["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["192.168.7.0/24"]);
+    let (_, v) = h.tool(ROOT, "admin.list_settings", json!({})).await;
+    assert!(v.to_string().contains("https://api.example.test"));
+    let (_, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert!(html.contains("https://app.example.test/cb") && html.contains("192.168.7.0/24"));
+    // Disable and delete work, and the flash reports a refusal.
+    post(vec![
+        ("action", "set_disabled"),
+        ("kind", "callback_range"),
+        ("id", "192.168.7.0/24"),
+        ("disabled", "true"),
+    ])
+    .await;
+    post(vec![
+        ("action", "delete"),
+        ("kind", "redirect_pattern"),
+        ("id", "https://app.example.test/cb"),
+    ])
+    .await;
+    let (_, v) = h
+        .tool(ROOT, "admin.list", json!({"kind": "callback_range"}))
+        .await;
+    assert_eq!(
+        v["result"]["structuredContent"]["items"][0]["disabled"],
+        json!(true)
+    );
+    post(vec![("action", "bogus")]).await;
+    let (_, _, html) = h.get(Some(&b), "/admin").await;
+    assert!(html.contains("Refused: "), "{html}");
+}
+
+#[tokio::test]
+async fn the_last_admin_credential_cannot_be_disabled_or_deleted() {
+    let h = spawn().await;
+    // Through the tools.
+    for (tool, args) in [
+        (
+            "admin.set_disabled",
+            json!({"kind": "static_key", "id": "root", "disabled": true}),
+        ),
+        ("admin.delete", json!({"kind": "static_key", "id": "root"})),
+    ] {
+        let (_, v) = h.tool(ROOT, tool, args).await;
+        assert!(
+            v.to_string().contains("last active credential"),
+            "{tool}: {v}"
+        );
+    }
+    // Through the UI (same code).
+    let b = h.login(ROOT).await;
+    let csrf = h.csrf(&b).await;
+    h.act(
+        &b,
+        Some(&h.base),
+        &csrf,
+        &[("action", "delete"), ("kind", "static_key"), ("id", "root")],
+    )
+    .await;
+    let (_, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert!(html.contains("last active credential"), "{html}");
+    assert_eq!(
+        h.tool(ROOT, "admin.list", json!({"kind": "static_key"}))
+            .await
+            .0,
+        200
+    );
+    // With a second admin key the first may go; the second then cannot.
+    let (_, v) = h
+        .tool(
+            ROOT,
+            "admin.create_static_key",
+            json!({"name": "backup", "scopes": ["stoa.admin"]}),
+        )
+        .await;
+    let backup = v["result"]["structuredContent"]["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, v) = h
+        .tool(
+            ROOT,
+            "admin.set_disabled",
+            json!({"kind": "static_key", "id": "root", "disabled": true}),
+        )
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+    let (_, v) = h
+        .tool(
+            &backup,
+            "admin.delete",
+            json!({"kind": "static_key", "id": "backup"}),
+        )
+        .await;
+    assert!(v.to_string().contains("last active credential"), "{v}");
+}
+
+#[tokio::test]
+async fn disabling_a_module_hides_and_refuses_its_tools_immediately() {
+    let h = spawn().await;
+    let has_knock = |names: &[String]| names.iter().any(|n| n.starts_with("knock."));
+    assert!(has_knock(&h.names(KNOCKER).await));
+    assert!(h.names(AGENT).await.iter().any(|n| n == "list_servers"));
+    let (_, v) = h.tool(KNOCKER, "knock.list_subscribers", json!({})).await;
+    assert!(v.get("error").is_none(), "baseline call works: {v}");
+
+    // Not by anyone without stoa.admin.
+    for key in [AGENT, MODULES] {
+        let (status, _) = h
+            .tool(
+                key,
+                "admin.set_module",
+                json!({"name": "knock", "enabled": false}),
+            )
+            .await;
+        assert_eq!(status, 403, "{key}");
+    }
+    assert!(has_knock(&h.names(KNOCKER).await));
+
+    // Via the tool: discovery and call time change with no restart.
+    let (_, v) = h
+        .tool(
+            ROOT,
+            "admin.set_module",
+            json!({"name": "knock", "enabled": false}),
+        )
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+    assert!(!has_knock(&h.names(KNOCKER).await));
+    assert!(
+        h.names(AGENT).await.iter().any(|n| n == "list_servers"),
+        "other modules unaffected"
+    );
+    let (_, v) = h.tool(KNOCKER, "knock.list_subscribers", json!({})).await;
+    assert!(v.to_string().contains("module_disabled"), "{v}");
+    let (_, v) = h.tool(ROOT, "admin.list_modules", json!({})).await;
+    assert!(
+        v.to_string().contains("\"enabled\":false") || v.to_string().contains("\"enabled\": false")
+    );
+
+    // Via the UI: the same state, switched back on.
+    let b = h.login(ROOT).await;
+    let csrf = h.csrf(&b).await;
+    let (_, _, html) = h.get(Some(&b), "/admin").await;
+    assert!(html.contains("disabled"));
+    h.act(
+        &b,
+        Some(&h.base),
+        &csrf,
+        &[
+            ("action", "set_module"),
+            ("name", "knock"),
+            ("enabled", "true"),
+        ],
+    )
+    .await;
+    assert!(has_knock(&h.names(KNOCKER).await));
+    let (_, v) = h.tool(KNOCKER, "knock.list_subscribers", json!({})).await;
+    assert!(v.get("error").is_none(), "{v}");
+
+    // Unknown modules and core names are refused.
+    for name in ["admin", "general", "nope"] {
+        let (_, v) = h
+            .tool(
+                ROOT,
+                "admin.set_module",
+                json!({"name": name, "enabled": false}),
+            )
+            .await;
+        assert!(v.get("error").is_some(), "{name}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn disabling_every_module_never_removes_admin_access() {
+    let h = spawn().await;
+    let (_, v) = h.tool(ROOT, "admin.list_modules", json!({})).await;
+    let modules: Vec<String> = v["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(modules.len() > 1);
+    for m in &modules {
+        let (_, v) = h
+            .tool(
+                ROOT,
+                "admin.set_module",
+                json!({"name": m, "enabled": false}),
+            )
+            .await;
+        assert!(v.get("error").is_none(), "{m}: {v}");
+    }
+    // Admin tools, guidance and the UI are still there.
+    let names = h.names(ROOT).await;
+    assert!(names.iter().any(|n| n == "admin.set_module"), "{names:?}");
+    assert!(names.iter().any(|n| n == "general.guidance"));
+    let (_, v) = h.tool(AGENT, "general.guidance", json!({})).await;
+    assert!(v.get("error").is_none(), "{v}");
+    let b = h.login(ROOT).await;
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 200);
+    // And one command turns a module back on.
+    let (_, v) = h
+        .tool(
+            ROOT,
+            "admin.set_module",
+            json!({"name": modules[0], "enabled": true}),
+        )
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn module_state_survives_a_restart() {
+    let h = spawn().await;
+    h.tool(
+        ROOT,
+        "admin.set_module",
+        json!({"name": "knock", "enabled": false}),
+    )
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let config = Config {
+        data_dir: h.dir.join("data"),
+        secrets_dir: Some(h.dir.join("secrets")),
+        static_keys_file: Some(h.dir.join("secrets/static-keys.json")),
+        base_url: base.clone(),
+        auth_disabled: false,
+        allowed_hosts: vec!["127.0.0.1".into()],
+        ..Config::default()
+    };
+    // Same database, new process state.
+    let router = build_router(AppState::new(config).unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let h2 = Harness {
+        base,
+        client: reqwest::Client::new(),
+        dir: h.dir.join("unused"),
+    };
+    assert!(
+        !h2.names(KNOCKER)
+            .await
+            .iter()
+            .any(|n| n.starts_with("knock."))
+    );
+}

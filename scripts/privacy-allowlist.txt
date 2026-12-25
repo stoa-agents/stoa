@@ -1,0 +1,21 @@
+# Allowlist for scripts/privacy-scan.*: "relative/path|literal substring".
+# A hit is suppressed only if the file matches AND the line contains the literal.
+
+# Fake credentialed URLs used as negative tests (must be rejected by URL normalizers).
+crates/stoa/src/instabox.rs|https://user:pass@api.instabox.sh
+crates/stoa/src/krino.rs|user:pass@krino.example.invalid
+crates/stoa/src/opencode.rs|user:pass@srv1.example.invalid
+crates/stoa/tests/krino.rs|user:pass@krino.example.invalid
+
+# Public example UUID fixtures (RFC-style 123e4567 / 550e8400 samples).
+crates/stoa/src/krino.rs|550e8400-e29b-41d4-a716-446655440000
+crates/stoa/src/openbot.rs|123e4567-e89b-42d3-a456-4266141740
+crates/stoa/src/openbot.rs|123E4567-E89B-42D3-A456-426614174000
+
+# Synthetic password in a unit test.
+crates/stoa/src/local_auth.rs|synthetic-concurrency-fixture
+
+# This file necessarily quotes the same literals.
+scripts/privacy-allowlist.txt|user:pass@
+scripts/privacy-allowlist.txt|446655440000
+scripts/privacy-allowlist.txt|426614174

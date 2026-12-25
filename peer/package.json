@@ -1,0 +1,12 @@
+{
+  "name": "openbot-peer-runtime",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Runtime npm dependencies of the vendored OpenBot peer bundle (peer/openbot-peer.mjs). Installed at build time by scripts/peer-install.sh; node_modules is not tracked.",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=18.20.0" },
+  "dependencies": {
+    "detect-libc": "2.1.2",
+    "node-datachannel": "0.33.6"
+  }
+}
