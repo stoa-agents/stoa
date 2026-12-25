@@ -13,8 +13,6 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 NEUTRAL_NAME="Stoa"; NEUTRAL_EMAIL="stoa@users.noreply.github.com"
 export GIT_AUTHOR_NAME="$NEUTRAL_NAME" GIT_AUTHOR_EMAIL="$NEUTRAL_EMAIL" GIT_COMMITTER_NAME="$NEUTRAL_NAME" GIT_COMMITTER_EMAIL="$NEUTRAL_EMAIL"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
-printf 'unrelated-test-term\n' > "$T/denylist.txt"
-export STOA_DENYLIST="$T/denylist.txt"
 
 # A fake gh: state lives in files under $T/pr, calls that change the PR are logged.
 mkdir -p "$T/bin" "$T/pr"
@@ -96,14 +94,13 @@ setup
 ( cd "$T/work" && git checkout -q staging && echo more > c.txt && git add c.txt && git commit -q -m "other work" && git push -q origin staging )
 before="$(staging_sha)"; land 1; rc=$?; refuse "staging moved" "merge origin/staging into feat/one"
 
-# a deny-list hit in the result
+# a token-shaped string in the result (assembled at run time so this file holds none)
+leak="ghp_$(printf 'a%.0s' $(seq 1 36))"
 setup; before="$(staging_sha)"
-( cd "$T/work" && git checkout -q feat/one && echo "contains secret-marker-xyz here" > leak.txt && git add leak.txt && git commit -q -m "leak" && git push -q origin feat/one && git checkout -q staging )
+( cd "$T/work" && git checkout -q feat/one && echo "contains $leak here" > leak.txt && git add leak.txt && git commit -q -m "leak" && git push -q origin feat/one && git checkout -q staging )
 git -C "$T/work" rev-parse origin/feat/one > "$T/pr/headRefOid"
-printf 'secret-marker-xyz\n' > "$T/denylist.txt"
-land 1; rc=$?; refuse "deny-list hit" "privacy-scan.sh --all failed"
-check "deny-list hit: the matched text is masked in the output" "! grep -q 'secret-marker-xyz' \"$T/out\""
-printf 'unrelated-test-term\n' > "$T/denylist.txt"
+land 1; rc=$?; refuse "token-shaped string" "privacy-scan.sh --all failed"
+check "token-shaped string: the matched text is masked in the output" "! grep -q \"$leak\" \"$T/out\""
 
 # a non-neutral commit identity on the branch is caught by the audit
 setup; before="$(staging_sha)"

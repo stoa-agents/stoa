@@ -11,13 +11,10 @@
 #   - commit messages: no trailers, no generated-with or co-author lines
 # and, through `gh` for the repository's open and closed pull requests and issues:
 #   - titles, bodies and comments
-# Exit 0 clean, 1 on any finding, 2 on an error (missing tool, no deny-list in strict mode).
+# Exit 0 clean, 1 on any finding, 2 on an error (missing tool).
 #
-# Deny-list: env STOA_DENYLIST, default ~/.stoa-dev/denylist.txt (exact lines, or
-# 're:' regexes). It never lives in a repository. When it is absent (CI) only the
-# public-safe checks run: identities, trailers, token shapes, private keys, personal
-# paths and stray e-mail addresses. Set STOA_AUDIT_STRICT=1 to make a missing
-# deny-list an error. Set STOA_AUDIT_REQUIRE_GH=1 to make an unreachable GitHub API an
+# Rules: identities, trailers, token shapes, private keys, personal paths and stray
+# e-mail addresses. Set STOA_AUDIT_REQUIRE_GH=1 to make an unreachable GitHub API an
 # error (CI does); otherwise that part is skipped with a notice. --no-remote skips it.
 # The allowlist scripts/privacy-allowlist.txt ('path|literal') applies to file content;
 # 'commit:<sha prefix>|reason' accepts a commit identity that cannot be changed (a commit
@@ -30,19 +27,14 @@ command -v git >/dev/null 2>&1 || { echo "git required" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 && PY=python3 || PY=python
 command -v "$PY" >/dev/null 2>&1 || { echo "python required" >&2; exit 2; }
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "not a git checkout" >&2; exit 2; }
-DL="${STOA_DENYLIST:-$HOME/.stoa-dev/denylist.txt}"
-if [ ! -f "$DL" ]; then
-  [ "${STOA_AUDIT_STRICT:-0}" = 1 ] && { echo "deny-list not found (set STOA_DENYLIST)" >&2; exit 2; }
-  DL=""
-fi
-export DL REMOTE root
+export REMOTE root
 export AL="${STOA_ALLOWLIST:-$root/scripts/privacy-allowlist.txt}"
 cd "$root" || exit 2
 exec "$PY" - <<'PYEOF'
 import json, os, re, subprocess, sys
 
 NEUTRAL = "Stoa <stoa@users.noreply.github.com>"
-root, dl, al = os.environ["root"], os.environ["DL"], os.environ["AL"]
+root, al = os.environ["root"], os.environ["AL"]
 remote = os.environ["REMOTE"] == "1"
 require_gh = os.environ.get("STOA_AUDIT_REQUIRE_GH") == "1"
 
@@ -54,17 +46,6 @@ def git(*args, raw=False):
     return p.stdout if raw else p.stdout.decode("utf-8", "replace")
 
 # ---- rules --------------------------------------------------------------
-exact, rx = [], []
-if dl:
-    for l in open(dl, encoding="utf-8", errors="replace").read().splitlines():
-        t = l.rstrip("\r")
-        if not t.strip() or t.lstrip().startswith("#"): continue
-        if t.startswith("re:"):
-            pat = t[3:]
-            try: rx.append(re.compile(pat))
-            except re.error: rx.append(re.compile(pat.replace("(?i)", ""), re.I))
-        else: exact.append(t)
-
 TOKEN_SHAPES = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -101,13 +82,6 @@ def report(where, kind, text):
 def scan(where, text, file=None, emails=True, attribution=False):
     """Scan one line of text; every distinct rule reports at most once per line."""
     if file and any((p == "*" or p == file) and lit in text for p, lit in allow): return
-    low = text.lower()
-    for e in exact:
-        i = low.find(e.lower())
-        if i >= 0: report(where, "deny-list", text[i:i + len(e)])
-    for r in rx:
-        m = r.search(text)
-        if m: report(where, "deny-list pattern", m.group(0))
     for r in TOKEN_SHAPES:
         m = r.search(text)
         if m: report(where, "secret or personal path", m.group(0))
@@ -126,7 +100,7 @@ refs = []
 for line in git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags").splitlines():
     if line.endswith("/HEAD"): continue
     refs.append(line)
-print("audit: %d refs (%s)" % (len(refs), "deny-list in use" if dl else "public-safe checks only, no deny-list"))
+print("audit: %d refs (%s)" % (len(refs), "public-safe checks"))
 
 for r in refs:
     short = re.sub(r"^refs/(heads|remotes|tags)/", "", r)

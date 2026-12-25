@@ -1,10 +1,9 @@
 <#
 Generic privacy scan. Scans staged diff (added lines), staged file names,
-commit message file (optional), and branch name against a private deny-list.
-Deny-list path: env STOA_DENYLIST, default ~/.stoa-dev/denylist.txt.
+commit message file (optional), and branch name for token shapes, private keys,
+personal paths and stray e-mail addresses (same rules as privacy-audit.sh).
 Usage: privacy-scan.ps1 [-DryRun] [-All] [CommitMsgFile]
 Use the exit code (0 clean, 1 hit, 2 error); do not pipe it, a pipe hides the status.
-Entries: plain lines = case-insensitive literals; "re:" lines = regex; "#" = comment.
 Allowlist: optional scripts/privacy-allowlist.txt (override: env STOA_ALLOWLIST), lines
 "relative/path|literal" or "*|literal"; a hit in file content is suppressed only when the
 file matches AND the offending line contains the literal. "#" = comment.
@@ -12,15 +11,18 @@ Output never includes full matched text (6-char masked preview only).
 #>
 param([switch]$DryRun, [switch]$All, [Parameter(Position=0)][string]$MsgFile)
 $ErrorActionPreference = 'Stop'
-$dl = $env:STOA_DENYLIST
-if (-not $dl) { $dl = Join-Path $HOME '.stoa-dev/denylist.txt' }
-if (-not (Test-Path $dl)) { Write-Error "deny-list not found (set STOA_DENYLIST)"; exit 2 }
-$exact = @(); $regex = @()
-foreach ($l in [IO.File]::ReadAllLines($dl)) {
-  $t = $l.TrimEnd("`r")
-  if (-not $t.Trim() -or $t.TrimStart().StartsWith('#')) { continue }
-  if ($t.StartsWith('re:')) { $regex += [regex]::new($t.Substring(3)) } else { $exact += $t }
-}
+$rules = @(
+  @('token', 'gh[pousr]_[A-Za-z0-9]{36,}'),
+  @('token', 'github_pat_[A-Za-z0-9_]{20,}'),
+  @('token', 'AKIA[0-9A-Z]{16}'),
+  @('token', 'xox[baprs]-[A-Za-z0-9-]{10,}'),
+  @('token', 'sk-[A-Za-z0-9]{32,}'),
+  @('private key', '-----BEGIN [A-Z ]*PRIVATE KEY-----'),
+  @('personal path', '(?i)\b[a-z]:\\users\\(?!public\b|default\b)[a-z0-9._-]+\\'),
+  @('personal path', '/Users/(?!Shared\b)[A-Za-z0-9._-]+/')
+) | ForEach-Object { ,@($_[0], [regex]::new($_[1])) }
+$emailRx = [regex]::new('[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)')
+$emailOk = [regex]::new('(?i)(^|\.)(users\.noreply\.github\.com|example\.(com|org|net|invalid)|[a-z]+\.invalid|[a-z]+\.test|localhost)$')
 $al = $env:STOA_ALLOWLIST
 if (-not $al) { $al = Join-Path (Split-Path -Parent $PSCommandPath) 'privacy-allowlist.txt' }
 $allow = @()
@@ -43,13 +45,12 @@ function Mask($s) { if ($s.Length -gt 6) { $s.Substring(0,6) + '...' } else { $s
 $script:hits = 0
 function Test-Text($where, $text, $file = $null) {
   if (Test-Allowed $file $text) { return }
-  foreach ($e in $exact) {
-    $i = $text.IndexOf($e, [StringComparison]::OrdinalIgnoreCase)
-    if ($i -ge 0) { Write-Output ("{0} exact [{1}]" -f $where, (Mask $text.Substring($i, $e.Length))); $script:hits++ }
+  foreach ($r in $rules) {
+    $m = $r[1].Match($text)
+    if ($m.Success) { Write-Output ("{0} {1} [{2}]" -f $where, $r[0], (Mask $m.Value)); $script:hits++ }
   }
-  foreach ($r in $regex) {
-    $m = $r.Match($text)
-    if ($m.Success) { Write-Output ("{0} regex [{1}]" -f $where, (Mask $m.Value)); $script:hits++ }
+  foreach ($m in $emailRx.Matches($text)) {
+    if (-not $emailOk.IsMatch($m.Groups[1].Value)) { Write-Output ("{0} e-mail [{1}]" -f $where, (Mask $m.Value)); $script:hits++ }
   }
 }
 function Test-Binary($bytes) { return ($bytes | Select-Object -First 8000) -contains 0 }
@@ -59,8 +60,7 @@ $files = if ($All) { @(git ls-files) } else { @(git diff --cached --name-only --
 if ($DryRun) {
   "mode: $(if ($All) {'all tracked'} else {'staged diff'})"
   "files to scan: $($files.Count)"
-  "deny-list exact entries: $($exact.Count)"
-  "deny-list regexes: $($regex.Count)"
+  "rules: $($rules.Count + 1)"
   "commit message file: $(if ($MsgFile) {$MsgFile} else {'(none)'})"
   "branch: scanned"
   exit 0
