@@ -21,7 +21,7 @@ cat > "$T/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
 d="$(dirname "$0")/../pr"
 case "$1 $2" in
-  "pr list") cat "$d/prs"; exit 0 ;;
+  "pr list") case "$*" in *--base*) cat "$d/prs"; exit 0 ;; *) exit 1 ;; esac ;;   # the audit's own pr list (CI has a token) must see gh as unavailable
   "pr checks") cat "$d/checks"; exit 0 ;;
   *) exit 1 ;;   # anything else (repo view, api): unavailable, so the audit skips its GitHub part
 esac
@@ -47,7 +47,7 @@ setup() { # origin.git with main behind staging by two commits; a fake open prom
   printf '7\t%s\n' "$(git -C "$T/origin.git" rev-parse refs/heads/staging)" > "$T/pr/prs"
   printf "$GREEN" > "$T/pr/checks"
 }
-promote() { (cd "$T/work" && bash "$PROMOTE" "$@") >"$T/out" 2>&1; }
+promote() { (cd "$T/work" && bash "$PROMOTE" "$@") >"$T/out" 2>&1; local r=$?; [ $r = 0 ] || sed 's/^/  | /' "$T/out" >&2; return $r; }
 sha() { git -C "$T/origin.git" rev-parse "refs/heads/$1"; }
 worktrees() { git -C "$T/work" worktree list | wc -l | tr -d ' '; }
 
