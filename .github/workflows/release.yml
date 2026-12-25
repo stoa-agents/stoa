@@ -6,6 +6,10 @@ name: Release
 # Every other trigger is a dry run: the same build, probes, checksums and notes,
 # uploaded as workflow artifacts, with nothing published. A manual run
 # (workflow_dispatch) and a pull request that touches this file are dry runs.
+# The full scripts/verify.sh (job verify) runs first on a version tag and on a manual run, and the
+# publish job needs it, so what ships is what was verified. A pull request that touches this file
+# skips verify on purpose: the full run takes 15-19 minutes and would bring back the wait that
+# pull requests into staging no longer pay; the light checks cover those pull requests.
 on:
   push:
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
@@ -20,7 +24,20 @@ concurrency:
   group: stoa-release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  verify:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify (scripts/verify.sh, every stage, in containers)
+        run: bash scripts/verify.sh
   build:
+    needs: verify
+    # verify is skipped on pull requests (see the top of this file); anything else needs it green.
+    if: ${{ !cancelled() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -112,8 +129,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
   publish:
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build]
+    if: ${{ needs.verify.result == 'success' && needs.build.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
