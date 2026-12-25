@@ -4,7 +4,7 @@
 #   scripts/land.sh [--dry-run] <pr-number>
 #
 # Run it from a checkout of the repository (Git Bash on Windows, or Linux). It requires the
-# pull request to be open, based on staging, with every CI check green; squashes the PR head
+# pull request to be open, based on staging, with the light CI checks (privacy-audit, external-hosts) green and no other check failing or pending; squashes the PR head
 # onto origin/staging in a temporary worktree as `Stoa <stoa@users.noreply.github.com>` (the PR
 # title as the subject, no trailers); runs scripts/privacy-scan.sh --all and
 # scripts/privacy-audit.sh on the result; verifies the squash commit's tree equals the PR
@@ -56,7 +56,15 @@ title="$(field title)" || die "cannot read the pull request"
 [ -n "$title" ] || die "#$PR has an empty title"
 case "$branch" in main|staging|'') die "refusing head branch '$branch'" ;; esac
 
-"$GH" pr checks "$PR" >/dev/null 2>&1 || { "$GH" pr checks "$PR" 2>&1 | sed 's/^/  /' >&2; die "CI checks are not all green (pending, failed or missing)"; }
+# Pull requests into staging run only the light checks (privacy-audit, external-hosts); the full
+# verify runs on the promotion pull request. Require both light jobs to have passed and every
+# check that does exist to be passing or skipped.
+checks="$("$GH" pr checks "$PR" --json name,bucket --jq '.[] | "\(.name)\t\(.bucket)"' 2>/dev/null)"
+bad_checks="$(printf '%s\n' "$checks" | awk -F'\t' 'NF >= 2 && $2 != "pass" && $2 != "skipping"')"
+[ -n "$checks" ] && [ -z "$bad_checks" ] \
+  && printf '%s\n' "$checks" | awk -F'\t' '$1 ~ /(^|[ \/])privacy-audit$/ && $2 == "pass"' | grep -q . \
+  && printf '%s\n' "$checks" | awk -F'\t' '$1 ~ /(^|[ \/])external-hosts$/ && $2 == "pass"' | grep -q . \
+  || { printf '%s\n' "$checks" | sed 's/^/  /' >&2; die "CI checks are not all green (the light checks privacy-audit and external-hosts must pass; pending, failed or missing)"; }
 
 if [ "$cross" = true ]; then
   git fetch --quiet "$REMOTE" "+refs/pull/$PR/head:refs/remotes/$REMOTE/pull/$PR" || die "cannot fetch the pull request head"

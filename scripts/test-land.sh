@@ -21,7 +21,7 @@ cat > "$T/bin/gh" <<'FAKE'
 d="$(dirname "$0")/../pr"
 case "$1 $2" in
   "pr view") f="$5"; [ -f "$d/$f" ] && { cat "$d/$f"; exit 0; } || exit 1 ;;
-  "pr checks") exit "$(cat "$d/checks_rc")" ;;
+  "pr checks") cat "$d/checks"; exit 0 ;;   # name<TAB>bucket lines, as --json name,bucket --jq prints them
   "pr comment") echo "comment $3 $*" >> "$d/log"; exit 0 ;;
   "pr close") echo "close $3" >> "$d/log"; exit 0 ;;
   *) exit 1 ;;   # anything else (repo view, api): unavailable, so the audit skips its GitHub part
@@ -47,7 +47,7 @@ setup() { # builds origin.git, work/ with staging + a feature branch; sets the f
   ) || { echo "setup failed" >&2; exit 2; }
   printf 'OPEN' > "$T/pr/state"; printf 'staging' > "$T/pr/baseRefName"; printf 'feat/one' > "$T/pr/headRefName"
   git -C "$T/work" rev-parse origin/feat/one > "$T/pr/headRefOid"
-  printf 'false' > "$T/pr/isCrossRepository"; printf 'Add b.txt' > "$T/pr/title"; printf '0' > "$T/pr/checks_rc"
+  printf 'false' > "$T/pr/isCrossRepository"; printf 'Add b.txt' > "$T/pr/title"; printf 'privacy-audit\tpass\nexternal-hosts\tpass\n' > "$T/pr/checks"
 }
 land() { (cd "$T/work" && bash "$LAND" "$@") >"$T/out" 2>&1; }
 staging_sha() { git -C "$T/origin.git" rev-parse refs/heads/staging; }
@@ -83,8 +83,14 @@ refuse() { # name, expected message fragment
   check "$1: says why" "grep -q -- \"$want\" \"$T/out\""
   check "$1: no worktree left" "[ \"\$(worktrees)\" = 1 ]"
 }
-setup; before="$(staging_sha)"; printf '1' > "$T/pr/checks_rc"; land 1; rc=$?; refuse "failing checks" "not all green"
-setup; before="$(staging_sha)"; printf '8' > "$T/pr/checks_rc"; land 1; rc=$?; refuse "pending checks" "not all green"
+setup; before="$(staging_sha)"; printf 'privacy-audit\tfail\nexternal-hosts\tpass\n' > "$T/pr/checks"; land 1; rc=$?; refuse "failing checks" "not all green"
+setup; before="$(staging_sha)"; printf 'privacy-audit\tpass\nexternal-hosts\tpending\n' > "$T/pr/checks"; land 1; rc=$?; refuse "pending checks" "not all green"
+setup; before="$(staging_sha)"; printf 'privacy-audit\tpass\n' > "$T/pr/checks"; land 1; rc=$?; refuse "a light check missing" "not all green"
+setup; before="$(staging_sha)"; : > "$T/pr/checks"; land 1; rc=$?; refuse "no checks at all" "not all green"
+setup; before="$(staging_sha)"; printf 'privacy-audit\tpass\nexternal-hosts\tpass\ncheck\tfail\n' > "$T/pr/checks"; land 1; rc=$?; refuse "a failing heavy check" "not all green"
+# the heavy check is not expected on a PR into staging: light jobs alone are enough (every setup above), and extra passing or skipped checks are fine
+setup; printf 'privacy-audit\tpass\nexternal-hosts\tpass\ncheck\tskipping\n' > "$T/pr/checks"; land --dry-run 1; rc=$?
+check "a skipped extra check does not block" "[ $rc = 0 ]"
 setup; before="$(staging_sha)"; printf 'CLOSED' > "$T/pr/state"; land 1; rc=$?; refuse "closed PR" "not OPEN"
 setup; before="$(staging_sha)"; printf 'main' > "$T/pr/baseRefName"; land 1; rc=$?; refuse "wrong base" "not staging"
 setup; before="$(staging_sha)"; git -C "$T/work" rev-parse origin/staging > "$T/pr/headRefOid"; land 1; rc=$?; refuse "branch moved after GitHub's head" "moved after"

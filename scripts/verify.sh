@@ -12,7 +12,7 @@
 #   --keep-cache                         with --remote, keep the cargo cache volume
 # Stages: fmt, clippy, hosts (scripts/check-external-hosts.sh: every host in a tracked file is
 # allowlisted; needs python3 on the host), land (scripts/test-land.sh: the merge script against a
-# throwaway bare repo), test, features (scripts/check-features.sh), e2e (real-binary knock test),
+# throwaway bare repo), promote (scripts/test-promote.sh: the same for the promotion script), test, features (scripts/check-features.sh), e2e (real-binary knock test),
 # reference (generated docs are current), claims (scripts/check-security-claims.sh), peer,
 # openbot (opt-in: needs STOA_TEST_OPENBOT_API_URL, _SIGNAL_URL and _TURN_URL, else skipped),
 # lint (scripts/lint-services.sh), image (scripts/check-image.sh), walkthrough
@@ -135,6 +135,7 @@ run "clippy" "${P}rust" "$copy && cargo clippy --locked --workspace --all-target
 if [ "$QUICK" = 0 ]; then
   host "hosts" bash scripts/check-external-hosts.sh --self-test
   host "land" bash scripts/test-land.sh
+  host "promote" bash scripts/test-promote.sh
   # knockd's process tests need ps (procps, in the image). e2e_ tests are their own stage.
   run "test" "${P}rust" "$copy && cargo test --locked --workspace --all-features -- --skip e2e_"
   run "features" "${P}rust" "$copy && bash scripts/check-features.sh"
