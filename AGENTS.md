@@ -14,3 +14,9 @@
 - No AI-attribution trailers in commits or PR text.
 - Tests and tools must not require or touch any real deployment.
 - Stop and ask a human for human-only steps: permissions, credentials, settings, repository visibility.
+- Testing defaults (guidance, not a gate): new behavior gets the lowest-level test that proves it, plus an integration test where it adds a tool or route.
+- A bug fix starts with a test that fails before the fix.
+- A changed contract (wire format, schema, generated reference) updates its golden or generated file in the same PR.
+- A security claim in `docs/security.md` names its test.
+- Anything needing a real third-party product or host is a manual UAT checklist in its issue, run by someone with that access; the PR says `UAT pending #N`.
+- If you skip a default, say why in the PR ("none, because ..." is fine).
