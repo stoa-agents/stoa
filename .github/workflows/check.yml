@@ -1,5 +1,6 @@
 name: Check
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main, staging]
     paths:
@@ -17,7 +18,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: stoa-check-${{ github.event.pull_request.number }}
+  group: stoa-check-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   check:
