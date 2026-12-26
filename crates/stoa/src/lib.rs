@@ -6,6 +6,7 @@ pub mod config;
 pub mod connect;
 pub mod db;
 pub mod doctor;
+pub mod hardening;
 #[cfg(feature = "instabox")]
 pub mod instabox;
 #[cfg(feature = "knock")]
@@ -149,6 +150,9 @@ impl AppState {
                 max_hops: config.knock_max_hops,
                 retry_base: Duration::from_millis(config.knock_retry_base_ms),
                 max_attempts: 5,
+                master_key: hardening::load_master_key(
+                    config.hardening_master_key_file.as_deref(),
+                )?,
             },
         )?;
         #[cfg(feature = "muse")]

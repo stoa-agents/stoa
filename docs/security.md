@@ -25,6 +25,24 @@ check (`cargo test -p stoa --test docs`).
   `test:knock::webhook_secret_generated_per_subscriber_and_shown_once`
 - Webhook signing secrets are never logged at any level.
   `test:knock::webhook_signing_secrets_are_never_logged`
+- The optional hardening profile (`STOA_HARDENING_MASTER_KEY_FILE`, off by
+  default) derives a webhook signing secret from a master key, the subscriber
+  label and a version. The database keeps only the version, and rotating the
+  version changes the secret. Without the key, a derived secret is never
+  guessed: delivery fails closed.
+  `test:lib::knock::tests::derived_webhook_secrets_follow_the_version`
+  `test:lib::knock::tests::derived_rows_hold_a_version_not_a_secret`
+  `test:lib::knock::tests::derived_secrets_fail_closed_without_the_master_key`
+- The master key file must lie outside the data and secrets directories, so the
+  key is never stored in the data volume; the server reads it and never writes
+  it, and its debug output is redacted.
+  `test:lib::hardening::tests::key_inside_the_data_or_secrets_directory_is_refused`
+  `test:lib::hardening::tests::master_key_debug_output_is_redacted`
+- `stoa doctor --hardening` reports permission and backup findings with a
+  remedy, and prints nothing when none apply.
+  `test:doctor::hardening_reports_permission_findings_with_remedy`
+  `test:doctor::hardening_is_silent_when_all_is_well`
+  `test:doctor::hardening_backup_reports_derived_secrets_without_their_master_key`
 - Muse gadget credential files are owner-only, and their values never appear in
   `Debug` output or error text.
   `test:muse_gadget::credentials_never_appear_in_debug_or_errors`

@@ -4,8 +4,8 @@
 /// (usage, one-line description). `stoa` with no command runs the server.
 pub const COMMANDS: &[(&str, &str)] = &[
     (
-        "doctor [--json]",
-        "Probe this installation and say what is wrong; exit 1 if any probe fails.",
+        "doctor [--json] [--hardening]",
+        "Probe this installation and say what is wrong; exit 1 if any probe fails. --hardening adds permission and backup findings, printed only when there are some.",
     ),
     (
         "connect <client> [--url BASE_URL]",
