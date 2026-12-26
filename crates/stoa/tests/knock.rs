@@ -881,6 +881,114 @@ async fn mcp_events_subscribe_challenge_deliver_and_410() {
     assert_eq!(v["error"]["data"]["reason"], "challenge_failed", "{v}");
 }
 
+async fn discover_dot(h: &Harness, key: &str) -> Value {
+    let (_, v) = h.tool(key, "knock.list_subscribers", json!({})).await;
+    let rows = structured(&v)["subscribers"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["label"], "dot");
+    rows[0].clone()
+}
+
+#[tokio::test]
+async fn delivery_diagnostics_follow_active_subscriptions_and_hide_private_data() {
+    let h = spawn_harness(60).await;
+    let cb = Arc::new(Mutex::new(Callback::default()));
+    let hook = spawn_callback(cb.clone()).await;
+    let (_, v) = h
+        .tool(
+            ALICE,
+            "knock.register_subscriber",
+            json!({"label": "dot", "backend": "mcp-events"}),
+        )
+        .await;
+    let public = json!({
+        "label": "dot", "backend": "mcp-events", "created_at": structured(&v)["created_at"]
+    });
+    let initial = discover_dot(&h, ALICE).await;
+    assert_eq!(initial["active_subscriptions"], 0, "{initial}");
+    assert_eq!(initial.get("last_delivery"), Some(&Value::Null));
+    assert_eq!(discover_dot(&h, BOB).await, public);
+
+    let subscribe = subscribe_params(&hook, WHSEC);
+    let (_, v) = h.rpc(ALICE, "events/subscribe", subscribe.clone()).await;
+    let id = v["result"]["id"].as_str().unwrap();
+    assert_eq!(discover_dot(&h, ALICE).await["active_subscriptions"], 1);
+    assert!(message_hits(&cb).is_empty());
+    // Expire only the event subscription. Reading discovery never probes it.
+    let db = rusqlite::Connection::open(h.dir.join("data/stoa.sqlite")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE knock_events_subscriptions SET expires_at=0 WHERE id=?1",
+            [id]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(discover_dot(&h, ALICE).await, initial);
+    h.rpc(ALICE, "events/subscribe", subscribe.clone()).await;
+    h.rpc(ALICE, "events/unsubscribe", unsubscribe_params(&hook))
+        .await;
+    assert_eq!(discover_dot(&h, ALICE).await, initial);
+    h.rpc(ALICE, "events/subscribe", subscribe).await;
+
+    h.knock_post(Some(SENDER), envelope("dot", "private-message-id"))
+        .await;
+    let accepted = discover_dot(&h, ALICE).await;
+    assert_eq!(accepted["last_delivery"]["outcome"], "callback_accepted");
+    assert!(accepted["last_delivery"]["at"].is_i64());
+    assert_eq!(discover_dot(&h, KNOCK_ADMIN).await, accepted);
+    assert_eq!(discover_dot(&h, BOB).await, public);
+
+    cb.lock().unwrap().message_statuses = vec![410];
+    h.knock_post(Some(SENDER), envelope("dot", "gone")).await;
+    let failed = discover_dot(&h, ALICE).await;
+    assert_eq!(failed["active_subscriptions"], 0);
+    assert_eq!(failed["last_delivery"]["outcome"], "failed");
+    assert_eq!(discover_dot(&h, BOB).await, public);
+    // Exact field sets exclude raw errors, senders, callback details and payloads.
+    for row in [accepted, failed] {
+        let mut expected = public.clone();
+        expected["active_subscriptions"] = row["active_subscriptions"].clone();
+        expected["expires_at"] = Value::Null;
+        expected["last_delivery"] = json!({
+            "outcome": row["last_delivery"]["outcome"],
+            "at": row["last_delivery"]["at"].as_i64().unwrap()
+        });
+        assert_eq!(row, expected);
+    }
+    assert_eq!(message_hits(&cb).len(), 2);
+    assert_eq!(challenge_hits(&cb).len(), 1);
+}
+
+#[tokio::test]
+async fn delivery_diagnostics_do_not_ack_inboxes_or_follow_a_reused_name() {
+    let h = spawn_harness(60).await;
+    let args = json!({"label":"dot","backend":"inbox"});
+    let (_, v) = h
+        .tool(
+            ALICE,
+            "knock.register_subscriber",
+            json!({"label":"dot","backend":"inbox","ttl_seconds":900}),
+        )
+        .await;
+    let expires = structured(&v)["expires_at"].as_i64().unwrap();
+    h.knock_post(Some(SENDER), envelope("dot", "stored")).await;
+    let stored = discover_dot(&h, ALICE).await;
+    assert_eq!(stored["expires_at"], expires);
+    assert!(discover_dot(&h, BOB).await.get("expires_at").is_none());
+    assert_eq!(stored["last_delivery"]["outcome"], "inbox_stored");
+    assert!(stored.get("active_subscriptions").is_none());
+    let (_, v) = h.tool(ALICE, "knock.inbox", json!({})).await;
+    assert_eq!(structured(&v)["messages"].as_array().unwrap().len(), 1);
+    h.tool(ALICE, "knock.unregister_subscriber", json!({"label":"dot"}))
+        .await;
+    h.tool(BOB, "knock.register_subscriber", args).await;
+    let reclaimed = discover_dot(&h, BOB).await;
+    assert_eq!(reclaimed.get("expires_at"), Some(&Value::Null));
+    assert_eq!(reclaimed.get("last_delivery"), Some(&Value::Null));
+    assert!(discover_dot(&h, ALICE).await.get("last_delivery").is_none());
+}
+
 async fn register_webhook(h: &Harness, key: &str, label: &str, hook: &str, extra: Value) -> Value {
     let mut args = json!({"label": label, "backend": "webhook", "endpoint_url": hook});
     for (k, v) in extra.as_object().unwrap() {

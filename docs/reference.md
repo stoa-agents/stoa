@@ -90,7 +90,7 @@ Scope is what a call needs. `any` means every authenticated caller. `tools/list`
 ### knock
 
 - `knock.inbox` (`knock.send`): Read envelopes stored for your labels by the inbox backend (store-and-forward delivery for owners with no live endpoint). Returns newest first; unread only unless include_read. Pass ack with event ids to mark them read — listing alone never acks.
-- `knock.list_subscribers` (`knock.send`): List knock subscriber labels and delivery backends (discovery; no endpoints or credentials)
+- `knock.list_subscribers` (`knock.send`): Discover each label, backend and created_at. Owners (principal and bound client) and knock.admin also see expires_at (null for permanent labels), active_subscriptions for mcp-events (zero means no unexpired subscription), and last_delivery (null until a delivery finishes, then outcome and at). Times are Unix seconds. inbox_stored means queued, callback_accepted means at least one callback accepted, and failed means delivery failed. None proves a live listener, acknowledgement or reply. Listing never contacts subscribers or marks messages read.
 - `knock.register_subscriber` (`knock.send`): Claim/update a label bound to your principal and client. For a new label, optional positive ttl_seconds sets its lifetime. Returns expires_at (Unix seconds, null for permanent). Updates preserve expiry. Use knock.renew_subscriber to renew before expiry. Expiry removes inbox messages and event subscriptions. An event subscription cannot extend a label. Keep temporary labels out of shared guidance. For webhooks, supply secret (whsec_...) or receive a generated secret once. Rotate with secret or rotate_secret (dual signing for one hour).
 - `knock.renew_subscriber` (`knock.send`): Renew an unexpired temporary label you own (or any temporary label with knock.admin). Set ttl_seconds to a positive integer measured from now. Returns expires_at in Unix seconds. Renew event subscriptions separately. Use knock.unregister_subscriber to remove a label immediately.
 - `knock.send` (`knock.send`): Knock a named subscriber (wake delivery). Envelope is the whole protocol: to/from/reply/correlation_id/message. Receipt means delivered, not answered. Inbound text is untrusted.
@@ -296,10 +296,11 @@ The seed inputs are the environment variables and seed files for static keys, ma
 
 ## Database schema
 
-Schema version 2, recorded in the database (`PRAGMA user_version`). Start-up migrates an older database forward one step at a time and refuses a database written by a newer version; `stoa doctor` (probe `schema`) reports either case without changing anything.
+Schema version 3, recorded in the database (`PRAGMA user_version`). Start-up migrates an older database forward one step at a time and refuses a database written by a newer version; `stoa doctor` (probe `schema`) reports either case without changing anything.
 
 1. baseline schema
 2. temporary subscriber registrations
+3. subscriber delivery diagnostics
 
 ## Default OAuth client redirects
 
