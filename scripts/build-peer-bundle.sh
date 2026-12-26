@@ -3,7 +3,7 @@
 # OpenBot peer bundle build (from the peer packaging project's mcp/
 # directory). That build pins everything that matters: upstream openbot tag
 # + commit and Bun version in release.mjs, node-datachannel 0.33.6 enforced
-# by its packager. Requires: a checkout of that project, node, and the exact
+# by its packager. Requires: a checkout of that project, node, npm, patch and the exact
 # Bun version release.mjs demands (it refuses any other).
 #
 # Usage: scripts/build-peer-bundle.sh /path/to/peer-source
@@ -16,37 +16,33 @@ trap 'rm -rf "$work"' EXIT
 (cd "$src/mcp" && node build.mjs)
 (cd "$src/mcp" && node package.mjs "$work/package")
 
-# Local patches to the vendored runtime (peer/patches/) are ours, not the
-# upstream build's: preserve them across the regeneration and reapply afterwards.
-# Dropping one silently reintroduces the bug it fixes (TURN credentials not reaching the polyfill).
-if [ -d "$repo/peer/patches" ]; then
-  cp -r "$repo/peer/patches" "$work/patches"
-fi
+# Build in a scratch tree. The packager may already patch its native
+# dependencies. Use the lockfile and TURN patch that Stoa actually ships.
+mkdir -p "$work/peer" "$work/scripts"
+cp "$repo/peer/package.json" "$repo/peer/package-lock.json" "$work/peer/"
+cp -r "$repo/peer/patches" "$work/peer/"
+cp "$work/package/.build/openbot-peer.mjs" "$work/peer/"
+cp "$work/package/UPSTREAM" "$work/peer/"
+cp "$repo/scripts/peer-install.sh" "$work/scripts/"
 
-rm -rf "$repo/peer"
-mkdir -p "$repo/peer"
-cp "$work/package/.build/openbot-peer.mjs" "$repo/peer/openbot-peer.mjs"
-cp -r "$work/package/node_modules" "$repo/peer/node_modules"
-cp "$work/package/UPSTREAM" "$repo/peer/UPSTREAM"
+for p in "$work"/peer/patches/*.patch; do
+  [ -e "$p" ] || continue
+  case "${p##*/}" in node-datachannel-*) continue ;; esac
+  echo "applying local peer patch: $p"
+  patch --batch --forward -p1 -d "$work" < "$p"
+done
 
-if [ -d "$work/patches" ]; then
-  mkdir -p "$repo/peer/patches"
-  cp -r "$work/patches/." "$repo/peer/patches/"
-  for p in "$repo"/peer/patches/*.patch; do
-    [ -e "$p" ] || continue
-    echo "applying local peer patch: $p"
-    patch -p1 -d "$repo" < "$p"
-  done
-fi
-
-# Endpoints come from deployment config, not built-in literals: structural
-# transform (no host names); fails the build unless every substitution lands.
-node "$repo/scripts/peer-endpoints-transform.mjs" "$repo/peer/openbot-peer.mjs"
-
-printf 'self-test' | node "$repo/peer/openbot-peer.mjs" | grep -F '"ready":true' >/dev/null
+export OPENBOT_PEER_DIR="$work/peer"
+node "$repo/scripts/peer-endpoints-transform.mjs" "$work/peer/openbot-peer.mjs"
+bash "$work/scripts/peer-install.sh"
+printf 'self-test' | node "$work/peer/openbot-peer.mjs" | grep -F '"ready":true' >/dev/null
 node "$repo/scripts/test-peer-turn-credentials.mjs" >/dev/null
 node "$repo/scripts/test-peer-conversation-tolerance.mjs" >/dev/null
 node "$repo/scripts/test-peer-conversation-paging.mjs" >/dev/null
 node "$repo/scripts/test-peer-endpoints.mjs" >/dev/null
 node "$repo/scripts/test-peer-endpoints-transform.mjs" >/dev/null
+
+# Publish only the validated bundle and pin. Keep the manifests, patches
+# and local installation untouched, including on a failed build.
+cp "$work/peer/openbot-peer.mjs" "$work/peer/UPSTREAM" "$repo/peer/"
 echo "peer bundle regenerated from upstream $(cat "$repo/peer/UPSTREAM")"
