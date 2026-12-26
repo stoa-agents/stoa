@@ -1019,13 +1019,9 @@ impl OpenBotStore {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let conn = rusqlite::Connection::open(path).map_err(|e| {
+        let conn = crate::db::open_connection(path).map_err(|e| {
             OpenBotError::NotConfigured(format!("openbot state store unavailable: {e}"))
         })?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| {
-                OpenBotError::NotConfigured(format!("openbot state store unavailable: {e}"))
-            })?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sends(
                id TEXT PRIMARY KEY, digest TEXT, receipt TEXT);
