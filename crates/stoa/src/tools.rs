@@ -2385,7 +2385,7 @@ impl StoaServer {
 
     #[tool(
         name = "openbot.list_threads",
-        description = "List an agent's native task IDs and states on a pinned host. Use the returned id as task_id."
+        description = "List an agent's native task IDs and states on a pinned host. Use the returned id as task_id. The main chat, when it has messages, is listed with id null and main true: omit task_id to read it."
     )]
     async fn openbot_list_threads(
         &self,
