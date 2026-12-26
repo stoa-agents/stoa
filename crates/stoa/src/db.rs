@@ -992,6 +992,27 @@ impl Db {
         Ok(out)
     }
 
+    /// One guidance revision by its version, or `None` when no such
+    /// revision exists.
+    pub fn guidance_revision(&self, version: i64) -> anyhow::Result<Option<GuidanceRevision>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT version,text,updated_by,updated_at FROM guidance_revisions WHERE version=?1",
+                params![version],
+                |r| {
+                    Ok(GuidanceRevision {
+                        version: r.get(0)?,
+                        text: r.get(1)?,
+                        updated_by: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     fn guidance_inner(conn: &Connection, seed: &str) -> anyhow::Result<GuidanceRevision> {
         let row = conn
             .query_row(
@@ -1124,5 +1145,24 @@ mod tests {
         assert_eq!(history[2].version, 3);
         assert_eq!(history[2].updated_by, "bob");
         assert!(history.iter().all(|r| r.updated_at > 0));
+    }
+
+    #[test]
+    fn guidance_revision_fetches_one_version_or_none() {
+        let db = Db::open_memory().unwrap();
+        db.update_guidance(SEED, "house rules v2", "alice").unwrap();
+        db.update_guidance(SEED, "house rules v3", "bob").unwrap();
+
+        // An earlier revision comes back with its own text and writer,
+        // not the current one.
+        let early = db.guidance_revision(2).unwrap().expect("version 2 exists");
+        assert_eq!(early.text, "house rules v2");
+        assert_eq!(early.updated_by, "alice");
+        // The seed is version 1 and stays retrievable.
+        let seed = db.guidance_revision(1).unwrap().expect("version 1 exists");
+        assert_eq!(seed.text, SEED);
+        // A version that was never written is absent, not an error.
+        assert!(db.guidance_revision(4).unwrap().is_none());
+        assert!(db.guidance_revision(0).unwrap().is_none());
     }
 }
