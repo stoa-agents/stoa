@@ -11,25 +11,46 @@ Stoa is a coordination layer that lets one person's AIs find, message and drive 
 
 ## Quick start
 
-You need Docker. This builds the image, starts Stoa on localhost with one admin key, checks it answers, then runs the doctor and prints how to connect Claude Code.
+Run Stoa locally on **Linux x86-64** with Docker, OpenSSL, curl and `sha256sum`. Docker pulls the public image on first use. You can run this without a Git checkout or registry login.
+
+Start in an empty directory with port `18765` available. This creates a container named `stoa` and a volume named `stoa-data`. For a fresh install, make sure both names are unused.
 
 <!-- quickstart -->
 ```sh
-mkdir -p secrets
-KEY=dev-key-change-me
-printf '[{"name":"dev","key_sha256":"%s","scopes":["opencode.use","stoa.admin"]}]\n' "$(printf %s "$KEY" | sha256sum | cut -d' ' -f1)" > secrets/static-keys.json
-docker build -t stoa .
-docker run -d --name stoa -p 127.0.0.1:18765:18765 -v "$PWD/secrets:/secrets:ro" -v stoa-data:/data -e STOA_SECRETS_DIR=/secrets -e STOA_ALLOWED_HOSTS=127.0.0.1 -e STOA_BASE_URL=http://127.0.0.1:18765 stoa
-for i in $(seq 60); do curl -fs http://127.0.0.1:18765/healthz >/dev/null && break; sleep 1; done
-curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18765/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H "authorization: Bearer $KEY" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+KEY=$(openssl rand -hex 32)
+(
+  # Let the container read the hash file even if the shell uses umask 077.
+  umask 022
+  mkdir secrets &&
+    printf '[{"name":"dev","key_sha256":"%s","scopes":["opencode.use","stoa.admin"]}]\n' \
+      "$(printf %s "$KEY" | sha256sum | cut -d' ' -f1)" > secrets/static-keys.json
+)
+docker run -d --name stoa -p 127.0.0.1:18765:18765 \
+  -v "$PWD/secrets:/secrets:ro" -v stoa-data:/data \
+  -e STOA_SECRETS_DIR=/secrets -e STOA_ALLOWED_HOSTS=127.0.0.1 \
+  -e STOA_BASE_URL=http://127.0.0.1:18765 \
+  "${STOA_IMAGE:-ghcr.io/stoa-agents/stoa:0.1.0}"
+for i in $(seq 60); do
+  curl -fs http://127.0.0.1:18765/healthz >/dev/null && break
+  sleep 1
+done
+printf 'authorization: Bearer %s\n' "$KEY" | \
+  curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18765/mcp \
+    -H @- -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 docker exec stoa stoa doctor
 docker exec stoa stoa connect claude-code
 ```
 
-`200` means the key works. The key is a development placeholder: replace it before exposing Stoa anywhere. To run from source instead, use the same `secrets/` directory with `STOA_SECRETS_DIR=./secrets cargo run --release -p stoa`.
+A `200` response means the key can list MCP tools. The last two commands check the installation and print Claude Code connection instructions.
+
+**Keep the admin key private.** The current shell holds it in `$KEY`. Save it in a password manager before closing the shell. The seed file contains only its hash. You can use the key at [the local admin page](http://127.0.0.1:18765/admin) to create a separate key with just the scopes your client needs.
+
+Use `docker stop stoa` and `docker start stoa` to stop and resume the server. The `stoa-data` volume retains your settings. Stoa reads the seed file on first setup, so replacing that file later will not rotate the key.
 
 ## Go further
 
+- [Stoa 0.1.0 release notes](docs/releases/0.1.0.md) cover supported clients, downloads and limitations.
 - [Reference](docs/reference.md): every tool, scope, variable and default, generated from the binary (`stoa reference`).
 - `stoa doctor` probes an installation; [troubleshooting](docs/troubleshooting.md) maps symptoms to its probes.
 - `stoa connect <client>` prints exact settings for Claude Code, claude.ai, ChatGPT and any MCP client.
@@ -37,6 +58,10 @@ docker exec stoa stoa connect claude-code
 - [knockd](crates/knockd/README.md): the sidecar that lets CLIs without a server mode be reached, and the tunnel notes for reaching Stoa from cloud products.
 
 ## Development
+
+To try a local build, run `docker build -t stoa-dev .` in the repository root, then `export STOA_IMAGE=stoa-dev` before running the quick start in a fresh directory. Use `unset STOA_IMAGE` to return to the published image.
+
+To run the binary from source with the same seed file, set `STOA_SECRETS_DIR` to the absolute path of the `secrets` directory and run `cargo run --release -p stoa` from the repository root.
 
 `scripts/verify.sh` (or `scripts/verify.ps1`) runs format, lint and tests in Docker. See `AGENTS.md`.
 

@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 case "$(head -n1 "$0")" in *$'\r') d="$(cd "$(dirname "$0")" && pwd)"; t="$(mktemp)"; tr -d '\r' < "$0" > "$t"; QS_SCRIPT_DIR="$d" exec bash "$t" "$@";; esac # CRLF checkouts: re-run an LF copy of this file
-# Run the README quick start literally, then clean up after it.
+# Run the README quick start against the local source, then clean up.
 #   scripts/quickstart.sh          needs Docker; builds the image as `stoa`
 # The block is the fenced sh block right after the `<!-- quickstart -->`
 # marker in README.md. Editing it into something that does not run fails this
 # script, and so the CI job that calls it. The block includes `stoa doctor` and
 # runs under `bash -e`, so a failing doctor fails the script.
 # To share a Docker host, set QUICKSTART_PREFIX (prepended to the container,
-# volume and image names) and QUICKSTART_PORT (host port); unset, the block
-# runs exactly as written.
+# volume and image names) and QUICKSTART_PORT (host port).
 set -eu
 root="$(cd "${QS_SCRIPT_DIR:-$(dirname "$0")}/.." && pwd)"
 cd "$root"
@@ -23,10 +22,8 @@ block="$(tr -d '\r' < README.md | awk '
 [ -n "$block" ] || { echo "quickstart.sh: no quick-start block in README.md" >&2; exit 2; }
 if [ -n "$prefix" ] || [ "$port" != 18765 ]; then
   block="$(printf '%s\n' "$block" | sed \
-    -e "s/-t stoa \./-t ${prefix}stoa ./" \
     -e "s/--name stoa /--name ${prefix}stoa /" \
     -e "s/-v stoa-data:/-v ${prefix}stoa-data:/" \
-    -e "s/ stoa\$/ ${prefix}stoa/" \
     -e "s/docker exec stoa /docker exec ${prefix}stoa /" \
     -e "s/127\.0\.0\.1:18765:18765/127.0.0.1:${port}:@CONTAINER@/" \
     -e "s/127\.0\.0\.1:18765/127.0.0.1:${port}/g" \
@@ -46,6 +43,9 @@ cleanup() {
 }
 trap cleanup EXIT
 export MSYS_NO_PATHCONV=1
-# Literally: every line of the block, in order, stopping at the first failure.
+# The release tag may not exist yet. Verify this checkout and let the
+# walkthrough reuse exactly the image exercised by the README.
+export STOA_IMAGE="${prefix}stoa"
+docker build -t "$STOA_IMAGE" .
 bash -eu -o pipefail -c "$block"
 echo "quickstart.sh: README quick start ran" >&2
