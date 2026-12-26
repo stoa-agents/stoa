@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -698,28 +697,6 @@ pub fn strip_unopted_approvals(scopes: Vec<String>, opted_in: bool) -> Vec<Strin
             .into_iter()
             .filter(|s| s != SCOPE_APPROVALS_ANSWER)
             .collect()
-    }
-}
-
-pub fn load_static_keys(path: Option<&Path>) -> Vec<StaticKey> {
-    let Some(path) = path else { return Vec::new() };
-    match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-            tracing::error!("invalid static keys file {}: {e}", path.display());
-            Vec::new()
-        }),
-        Err(_) => Vec::new(),
-    }
-}
-
-pub fn load_machine_clients(path: Option<&Path>) -> Vec<MachineClient> {
-    let Some(path) = path else { return Vec::new() };
-    match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-            tracing::error!("invalid machine clients file {}: {e}", path.display());
-            Vec::new()
-        }),
-        Err(_) => Vec::new(),
     }
 }
 
