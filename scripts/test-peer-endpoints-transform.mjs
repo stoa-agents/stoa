@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { transform } from './peer-endpoints-transform.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const committed = readFileSync(path.join(here, '..', 'peer', 'openbot-peer.mjs'), 'utf8');
+const peerDir = process.env.OPENBOT_PEER_DIR ?? path.join(here, '..', 'peer');
+const committed = readFileSync(path.join(peerDir, 'openbot-peer.mjs'), 'utf8');
 
 const s = committed.indexOf('// LOCAL PATCH (Stoa local patch): the account API and signal endpoints');
 const e = committed.indexOf('var fingerprint = ');
