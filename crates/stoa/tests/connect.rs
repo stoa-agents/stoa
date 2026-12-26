@@ -74,6 +74,10 @@ fn a_server_without_the_facade_is_described_as_key_only() {
     assert!(cloud.contains("not https"), "{cloud}");
     assert!(cloud.contains("choose API key"), "{cloud}");
     assert!(!cloud.contains("Claude's OAuth client"), "{cloud}");
+    assert!(!cloud.contains("Automatic registration"), "{cloud}");
+    let chatgpt = render("chatgpt", &md).unwrap();
+    assert!(chatgpt.contains("no OAuth facade"), "{chatgpt}");
+    assert!(!chatgpt.contains("Select OAuth"), "{chatgpt}");
 }
 
 #[test]
@@ -169,5 +173,27 @@ async fn metadata_fetched_from_a_running_server_equals_the_configured_metadata()
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let fetched = Metadata::fetch(&base).await.unwrap();
     assert_eq!(fetched, expected);
+    // Refresh access is an authorization-server capability. It is not
+    // a permission to call an MCP tool on the protected resource.
+    let auth: serde_json::Value =
+        reqwest::get(format!("{base}/.well-known/oauth-authorization-server"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert!(
+        auth["scopes_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("offline_access"))
+    );
+    assert!(
+        auth["grant_types_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("refresh_token"))
+    );
+    assert!(!fetched.scopes.iter().any(|s| s == "offline_access"));
     let _ = std::fs::remove_dir_all(&dir);
 }

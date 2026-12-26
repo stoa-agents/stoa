@@ -1,8 +1,8 @@
-In ChatGPT (Business, Enterprise or Edu plans) open Plugins, select the plus button, then Add custom MCP server. Enter a name, then this server URL under Connection:
+In ChatGPT (Business, Enterprise or Edu), open Plugins and select Add > Add custom MCP server. Enter a name. Under Connection, enter this Server URL.
 
   https://stoa.example.test/mcp
 
-Configure authentication for the server as described below, select the risk warning checkbox, then select Create as a plugin. Developer mode is not required.
+Select OAuth under Authentication. In Advanced OAuth settings, keep Dynamic Client Registration (DCR) and select only the scopes you need. Review the risk warning. If you accept it, select I understand and want to continue, then Create as a plugin. Follow the prompts to connect. Review the discovered tools before use. Developer mode is not required.
 
 Sign-in is OAuth 2.1 with PKCE (S256) and dynamic client registration; the client discovers everything from the resource URL.
   authorization endpoint: https://stoa.example.test/authorize
