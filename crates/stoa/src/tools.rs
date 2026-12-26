@@ -2160,7 +2160,7 @@ impl StoaServer {
 
     #[tool(
         name = "general.guidance_history",
-        description = "Read the revision history of the shared coordination house rules (general.guidance). With no arguments, lists every revision newest first: version, updated_by, updated_at (no text). With `version`, returns that revision's full text with its version, updated_by and updated_at. Read-only: revisions are never changed. Unknown versions are not_found. Available to any authenticated participant; no module scope required."
+        description = "Read the revision history of the shared coordination house rules (general.guidance). With no arguments, lists every revision newest first: version, updated_by, updated_at (no text). With `version`, returns that revision's full text with its version, updated_by and updated_at. Read-only: revisions are never changed. History is visible to every participant, including text that was later replaced, so never put secrets in guidance. Unknown versions are not_found. Available to any authenticated participant; no module scope required."
     )]
     async fn general_guidance_history(
         &self,
