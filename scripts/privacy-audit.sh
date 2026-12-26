@@ -59,7 +59,7 @@ TOKEN_SHAPES = [
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 EMAIL_OK = re.compile(r"(?i)(^|\.)(users\.noreply\.github\.com|example\.(com|org|net|invalid)|[a-z]+\.invalid|[a-z]+\.test|localhost)$")
 TRAILER = re.compile(r"^\s*[A-Za-z][A-Za-z-]*:\s.*<[^<>\s]+@[^<>\s]+>\s*$")
-ATTRIBUTION = re.compile(r"(?i)co-authored-by|signed-off-by|generated (with|by) |\U0001F916")
+ATTRIBUTION = re.compile(r"(?i)co-authored-by|signed-off-by|\bgenerated (with|by) |\U0001F916")
 
 allow = []
 accepted = {}  # commit sha prefix -> reason, from 'commit:<sha>|reason' lines
