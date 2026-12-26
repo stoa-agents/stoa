@@ -72,6 +72,8 @@ fn a_server_without_the_facade_is_described_as_key_only() {
     assert!(!text.contains("authorization endpoint"));
     let cloud = render("claude.ai", &md).unwrap();
     assert!(cloud.contains("not https"), "{cloud}");
+    assert!(cloud.contains("choose API key"), "{cloud}");
+    assert!(!cloud.contains("Claude's OAuth client"), "{cloud}");
 }
 
 #[test]

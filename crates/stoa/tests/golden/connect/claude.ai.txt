@@ -1,6 +1,10 @@
-In claude.ai add a custom connector with this URL and leave the client id and secret empty:
+In claude.ai open https://claude.ai/customize/connectors, select + Add, then Add custom connector. Enter this URL and select Continue:
 
   https://stoa.example.test/mcp
+
+Keep OAuth as the sign-in method. Under OAuth client keep the option Claude selected (Claude's OAuth client (CIMD) or Automatic registration (DCR)); choose Your own OAuth client only if the server's documentation requires a client you registered, then enter its client ID. Select Add.
+
+On Team or Enterprise plans an Owner adds the connector under Organization settings > Connectors; members then connect with their own account.
 
 Sign-in is OAuth 2.1 with PKCE (S256) and dynamic client registration; the client discovers everything from the resource URL.
   authorization endpoint: https://stoa.example.test/authorize
