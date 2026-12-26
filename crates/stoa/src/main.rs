@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| "127.0.0.1".into());
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let resp = client
             .post(format!("http://127.0.0.1:{port}/mcp"))
