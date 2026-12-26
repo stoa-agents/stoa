@@ -13,10 +13,10 @@ use serde_json::{Value, json};
 #[cfg(any(feature = "muse", test))]
 use crate::auth::SCOPE_MUSE_CHAT;
 use crate::auth::{
-    Claims, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_FEEDBACK_USE, SCOPE_INSTABOX,
-    SCOPE_INSTABOX_ADMIN, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE,
-    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, admin_of, issue_downstream_local_token,
-    issue_downstream_token, validate_issuer_jwt,
+    Claims, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_FEEDBACK_USE, SCOPE_GENERAL_EDIT,
+    SCOPE_INSTABOX, SCOPE_INSTABOX_ADMIN, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN,
+    SCOPE_KRINO_USE, SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, admin_of,
+    issue_downstream_local_token, issue_downstream_token, validate_issuer_jwt,
 };
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
@@ -38,7 +38,7 @@ use crate::{AppState, PRODUCT_NAME};
 /// (`approvals_answer` boolean claim; see `grant_scopes`).
 pub fn facade_scopes() -> Vec<&'static str> {
     #[allow(unused_mut)]
-    let mut scopes = vec![SCOPE_USE, SCOPE_ADMIN];
+    let mut scopes = vec![SCOPE_USE, SCOPE_ADMIN, SCOPE_GENERAL_EDIT];
     #[cfg(feature = "knock")]
     scopes.extend([SCOPE_KNOCK_SEND, SCOPE_KNOCK_ADMIN]);
     #[cfg(feature = "openbot")]
@@ -921,7 +921,7 @@ pub fn grant_log_line(requested: &[String], claims: &Claims, granted: &[String])
         None => "absent",
     };
     format!(
-        "oauth_grant requested=[{}] upstream_scope=[{}] entitlement_claims={{opencode_use:{} opencode_admin:{} knock_send:{} knock_admin:{} openbot:{} openbot_admin:{} instabox:{} instabox_admin:{} krino_use:{} krino_admin:{} muse_chat:{} approvals_answer:{}}} entitled=[{}] granted=[{}]",
+        "oauth_grant requested=[{}] upstream_scope=[{}] entitlement_claims={{opencode_use:{} opencode_admin:{} knock_send:{} knock_admin:{} openbot:{} openbot_admin:{} instabox:{} instabox_admin:{} krino_use:{} krino_admin:{} muse_chat:{} general_edit:{} approvals_answer:{}}} entitled=[{}] granted=[{}]",
         requested.join(" "),
         upstream_scope.join(" "),
         flag(claims.opencode_use),
@@ -935,6 +935,7 @@ pub fn grant_log_line(requested: &[String], claims: &Claims, granted: &[String])
         flag(claims.krino_use),
         flag(claims.krino_admin),
         flag(claims.muse_chat),
+        flag(claims.general_edit),
         flag(claims.approvals_answer),
         claims.scopes().join(" "),
         granted.join(" "),
@@ -1315,6 +1316,28 @@ mod tests {
         );
         assert!(!granted.iter().any(|s| s == SCOPE_USE), "{granted:?}");
         assert!(!granted.iter().any(|s| s == SCOPE_ADMIN), "{granted:?}");
+    }
+
+    #[test]
+    fn general_edit_granted_only_when_entitled() {
+        // Off by omission: an entitled-everything-else token does not get it.
+        let granted = grant_scopes(&[], &strings(&[SCOPE_USE]));
+        assert!(
+            !granted.iter().any(|s| s == SCOPE_GENERAL_EDIT),
+            "{granted:?}"
+        );
+        // Requested but not entitled: not granted.
+        let granted = grant_scopes(&strings(&[SCOPE_GENERAL_EDIT]), &strings(&[SCOPE_USE]));
+        assert!(
+            !granted.iter().any(|s| s == SCOPE_GENERAL_EDIT),
+            "{granted:?}"
+        );
+        // Requested and entitled: granted, and nothing else crosses in.
+        let granted = grant_scopes(
+            &strings(&[SCOPE_GENERAL_EDIT]),
+            &strings(&[SCOPE_GENERAL_EDIT]),
+        );
+        assert_eq!(granted, strings(&[SCOPE_GENERAL_EDIT]));
     }
 
     #[cfg(feature = "muse")]

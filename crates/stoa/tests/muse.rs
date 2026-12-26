@@ -203,8 +203,8 @@ async fn approvals_scope_split_and_labelled_stubs() {
     assert_eq!(status, 403);
 
     // the owner's client (approvals.answer only) sees exactly that tool
-    // plus the general.* tools, which every authenticated participant
-    // sees by design; the agent muse.chat scope is distinct and does
+    // plus the general read tools, which every authenticated participant
+    // sees by design (the edit tools need general.edit); the agent muse.chat scope is distinct and does
     // not flow to him either.
     let names = h.tool_names(OWNER).await;
     assert_eq!(
@@ -212,8 +212,7 @@ async fn approvals_scope_split_and_labelled_stubs() {
         vec![
             "approvals.answer".to_string(),
             "general.guidance".to_string(),
-            "general.guidance_history".to_string(),
-            "general.guidance_update".to_string()
+            "general.guidance_history".to_string()
         ],
         "{names:?}"
     );
@@ -428,14 +427,13 @@ async fn machine_client_approvals_needs_opt_in_and_explicit_request() {
     assert_eq!(v["scope"], "approvals.answer", "{v}");
     let token = v["access_token"].as_str().unwrap().to_string();
     let names = h.tool_names(&token).await;
-    // approvals.answer plus the scope-free general.* tools, nothing else.
+    // approvals.answer plus the scope-free general read tools, nothing else.
     assert_eq!(
         names,
         vec![
             "approvals.answer".to_string(),
             "general.guidance".to_string(),
-            "general.guidance_history".to_string(),
-            "general.guidance_update".to_string()
+            "general.guidance_history".to_string()
         ],
         "{names:?}"
     );

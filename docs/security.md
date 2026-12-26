@@ -85,6 +85,15 @@ check (`cargo test -p stoa --test docs`).
   `test:lib::openbot::policy_db_tests::star_grant_unites_with_the_callers_own_grant`
   `test:lib::openbot::tests::revoking_or_unpinning_refuses_the_next_call_while_the_watch_runs`
   `test:lib::openbot::policy_db_tests::every_change_is_audited_with_actor_and_time`
+- Editing the shared house rules needs the `general.edit` scope, which is off by
+  default and granted per participant by the operator through the admin tools.
+  `stoa.admin` does not carry it, and reading the guidance and its history needs
+  no scope. Participants are the operator's own agents acting for the operator;
+  the operator decides who may change shared guidance, and every change is
+  attributed and revertible through `general.guidance_history`.
+  `test:integration::guidance_edit_tools_need_general_edit_and_reads_do_not`
+  `test:integration::general_edit_is_off_by_default_and_granted_per_participant_by_the_operator`
+  `test:lib::auth::tests::general_edit_entitlement_authoritative_and_implies_nothing`
 - `approvals.answer` is never implied by any other scope, admin scopes
   included, and is not granted by default or in loopback development mode.
   `test:lib::auth::tests::approvals_never_implied_and_not_in_dev`
