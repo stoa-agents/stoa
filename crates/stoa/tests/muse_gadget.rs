@@ -2,6 +2,7 @@
 //! refresh and VM wake against loopback mock servers. No Muse host is ever
 //! contacted. The Noise / WSS transport is not part of phase 1.
 
+#![cfg(feature = "knock")]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
