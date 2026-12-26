@@ -1,5 +1,5 @@
 //! The schema version is recorded in the database: a fresh database is
-//! created at the baseline (version 1), reopening changes nothing, an older
+//! created at the current version, reopening changes nothing, an older
 //! version migrates forward, a newer one is refused, and `stoa doctor`
 //! reports each case without changing anything.
 
@@ -56,7 +56,8 @@ async fn doctor_in(dir: &Path) -> stoa::doctor::Report {
 #[test]
 fn migrations_are_numbered_from_one_and_define_the_version() {
     let list = migration_list();
-    assert_eq!(SCHEMA_VERSION, 1, "the baseline is version 1");
+    assert_eq!(list[0], (1, "baseline schema"));
+    assert_eq!(list[1], (2, "temporary subscriber registrations"));
     assert_eq!(list.len() as i64, SCHEMA_VERSION);
     for (i, (version, name)) in list.iter().enumerate() {
         assert_eq!(*version, i as i64 + 1);
@@ -95,11 +96,11 @@ fn a_fresh_database_has_the_baseline_tables_and_reopening_is_idempotent() {
     ] {
         assert!(first.contains(&table.to_string()), "{table} in {first:?}");
     }
-    assert_eq!(version_of(&path), 1);
+    assert_eq!(version_of(&path), SCHEMA_VERSION);
 
     // Opening again changes nothing.
     drop(Db::open(&path).unwrap());
-    assert_eq!(version_of(&path), 1);
+    assert_eq!(version_of(&path), SCHEMA_VERSION);
     assert_eq!(tables(&path), first);
     assert!(schema_status(&path).unwrap().unwrap().pending.is_empty());
     let _ = std::fs::remove_dir_all(&dir);

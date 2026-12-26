@@ -140,10 +140,27 @@ struct Migration {
 /// generated reference all derive from this table. Version 1 is the
 /// baseline. Tables owned by a module without a history of its own (openbot,
 /// muse) are created when the module starts.
-const MIGRATIONS: &[Migration] = &[Migration {
-    name: "baseline schema",
-    apply: |conn| conn.execute_batch(BASELINE_TABLES).map_err(Into::into),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        name: "baseline schema",
+        apply: |conn| conn.execute_batch(BASELINE_TABLES).map_err(Into::into),
+    },
+    Migration {
+        name: "temporary subscriber registrations",
+        apply: |conn| {
+            conn.execute_batch(
+                "ALTER TABLE knock_subscribers ADD COLUMN expires_at INTEGER;
+                 ALTER TABLE knock_subscribers ADD COLUMN registration_id TEXT NOT NULL DEFAULT '';
+                 UPDATE knock_subscribers SET registration_id=lower(hex(randomblob(16)));
+                 CREATE INDEX knock_inbox_by_label ON knock_inbox(label);
+                 CREATE INDEX knock_deliveries_by_label ON knock_deliveries(to_label);
+                 CREATE INDEX knock_subscriber_expiry ON knock_subscribers(expires_at)
+                   WHERE expires_at IS NOT NULL;",
+            )?;
+            Ok(())
+        },
+    },
+];
 
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -1133,6 +1150,30 @@ mod tests {
     use super::*;
 
     const SEED: &str = "factory default guidance";
+
+    #[test]
+    fn baseline_labels_remain_permanent_and_receive_distinct_registration_ids() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(BASELINE_TABLES).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=1;
+             INSERT INTO knock_subscribers(label,backend,owner_principal,created_at)
+             VALUES('first','inbox','owner',1),('second','mcp-events','owner',2);",
+        )
+        .unwrap();
+        init_schema(&mut conn).unwrap();
+        let read = |c: &Connection| {
+            c.prepare("SELECT registration_id FROM knock_subscribers WHERE expires_at IS NULL ORDER BY label")
+                .unwrap().query_map([], |r| r.get::<_,String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let ids = read(&conn);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| !id.is_empty()));
+        assert_ne!(ids[0], ids[1]);
+        init_schema(&mut conn).unwrap();
+        assert_eq!(read(&conn), ids);
+    }
 
     #[test]
     fn guidance_seeds_on_fresh_db() {

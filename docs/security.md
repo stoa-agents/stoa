@@ -32,14 +32,21 @@ check (`cargo test -p stoa --test docs`).
   guessed: delivery fails closed. The secret is shown once, in the response to
   subscribe or rotate; no tool or command shows it again, and only someone
   holding the master key file can re-derive it (label and version are in the
-  database). Unregistering a label deletes its version, so registering it again
-  starts at version 1 and yields the same secret as before: rotate after
-  re-registering. Explicit subscriber-supplied secrets are still stored as given
+  database). Unregistering a permanent label deletes its version. Registering
+  it as permanent again starts at version 1 and yields the same secret as
+  before, so rotate after re-registering. Temporary labels also use the
+  registration ID in the derivation. Reclaiming an expired name produces
+  a fresh derived secret. Explicit subscriber-supplied secrets are still stored as given
   (encryption at rest for them is a follow-up).
   `test:lib::knock::tests::derived_secret_shown_at_subscribe_verifies_the_signed_delivery`
   `test:lib::knock::tests::derived_webhook_secrets_follow_the_version`
   `test:lib::knock::tests::derived_rows_hold_a_version_not_a_secret`
   `test:lib::knock::tests::derived_secrets_fail_closed_without_the_master_key`
+  `test:lib::knock::tests::temporary_webhook_reclaims_get_new_derived_secrets`
+- Once a temporary registration expires, the name can be reclaimed without
+  inheriting inbox messages, delivery history or callback subscriptions.
+  `test:lib::knock::tests::temporary_registration_survives_restart_and_reclaim_is_isolated`
+  `test:knock::event_subscriptions_cannot_extend_or_follow_an_expired_label`
 - The master key file must lie outside the data and secrets directories, so the
   key is never stored in the data volume; relative paths, `..` and symlinks are
   resolved before the comparison. The server reads the key and never writes it,
