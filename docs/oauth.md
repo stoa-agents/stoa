@@ -44,7 +44,8 @@ When these claims are present they are authoritative; the scope string alone
 never grants a scope. `approvals.answer` is mapped only for the owner's own
 client or group, because it is the human-only scope. `general.edit` (the
 house-rules edit scope) maps to `general_edit` the same way; map it only to the
-participants the operator chooses to let edit shared guidance. Add the scopes clients
+participants the operator chooses to let edit shared guidance (it is off by
+default; `stoa.admin` does not carry it). Add the scopes clients
 should request to `STOA_UPSTREAM_SCOPES`: the default asks only for the
 OpenCode scopes, because requesting a scope the IdP does not define can fail the
 whole authorize request. Check a real token before go-live: issuer (trailing

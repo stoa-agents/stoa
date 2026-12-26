@@ -91,6 +91,14 @@ check (`cargo test -p stoa --test docs`).
   no scope. Participants are the operator's own agents acting for the operator;
   the operator decides who may change shared guidance, and every change is
   attributed and revertible through `general.guidance_history`.
+  Behaviour change: `general.guidance_update` used to be open to every
+  authenticated participant, so existing static keys, machine clients and local
+  accounts lose guidance editing until the operator grants `general.edit`. A
+  holder of `stoa.admin` is not locked out: it creates a new key or machine
+  client with `general.edit` through `admin.create_static_key` or
+  `admin.create_machine_client` (or the admin UI form, scopes field); an
+  identity-provider participant needs the `general_edit` claim mapped. Loopback
+  development mode with auth disabled still holds every surface scope.
   `test:integration::guidance_edit_tools_need_general_edit_and_reads_do_not`
   `test:integration::general_edit_is_off_by_default_and_granted_per_participant_by_the_operator`
   `test:lib::auth::tests::general_edit_entitlement_authoritative_and_implies_nothing`
