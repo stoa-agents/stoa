@@ -258,6 +258,11 @@ check (`cargo test -p stoa --test docs`).
   its origin on a form submission. A logout request with a null origin is
   refused even with a valid session and CSRF token.
   `test:admin_ui::admin_forms_preserve_the_browser_origin_on_same_origin_posts`
+- After a successful sign-in through an external identity provider, the
+  admin callback returns a script-free page that opens `/admin` in a new
+  same-site navigation. This lets the browser send the Strict session cookie.
+  The page uses `no-referrer` to keep the callback URL out of the next request.
+  `test:integration::upstream_admin_signs_in_through_the_built_in_client_only_with_the_claim`
 - The admin UI never renders keys, secrets or hashes; a new one is shown once,
   in the response that created it.
   `test:admin_ui::secrets_are_never_rendered_and_one_time_values_show_once`
