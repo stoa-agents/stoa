@@ -2538,11 +2538,15 @@ async fn opencode_upstream_does_not_follow_redirects() {
 /// A server whose base URL is its bound address, so the upstream callback
 /// lands back on it, with the facade enabled against `issuer`.
 async fn spawn_oauth_facade(issuer: String) -> Harness {
+    spawn_oauth_facade_with(issuer, |_| {}).await
+}
+
+async fn spawn_oauth_facade_with(issuer: String, configure: impl FnOnce(&mut Config)) -> Harness {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let dir = std::env::temp_dir().join(format!("stoa-test-{}", rand_suffix()));
     std::fs::create_dir_all(dir.join("data")).unwrap();
-    let config = Config {
+    let mut config = Config {
         base_url: base.clone(),
         resource_url: format!("{base}/mcp"),
         data_dir: dir.join("data"),
@@ -2552,8 +2556,11 @@ async fn spawn_oauth_facade(issuer: String) -> Harness {
         allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
         ..Config::default()
     };
+    configure(&mut config);
     let state = AppState::new(config).unwrap();
-    tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    // As the binary serves: the peer address is what per-source limits see.
+    let app = build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Harness {
         base,
         dir,
@@ -2790,5 +2797,299 @@ async fn public_registration_is_unchanged_and_unknown_methods_are_refused() {
     assert_eq!(
         resp.json::<Value>().await.unwrap()["error"],
         "invalid_client_metadata"
+    );
+}
+
+/// Sends a revocation request; `basic` is an optional `Authorization: Basic` pair.
+async fn revoke_with(
+    h: &Harness,
+    form: &[(&str, &str)],
+    basic: Option<(&str, &str)>,
+) -> reqwest::Response {
+    let mut req = h.client.post(format!("{}/revoke", h.base));
+    if let Some((id, secret)) = basic {
+        req = req.basic_auth(id, Some(secret));
+    }
+    req.form(form).send().await.unwrap()
+}
+
+/// Obtains a refresh token for a registered client (authorization-code grant).
+async fn refresh_token_for(h: &Harness, id: &str, secret: Option<&str>) -> String {
+    let code = authorize_for_code(&h.client, &h.base, id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let auth = match secret {
+        Some(s) => TokenAuth::Post(s),
+        None => TokenAuth::Public,
+    };
+    let resp = exchange_code(&h.client, &h.base, id, &code, auth).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let tokens: Value = resp.json().await.unwrap();
+    tokens["refresh_token"].as_str().unwrap().to_string()
+}
+
+/// Redeems a refresh token as the given client; returns the HTTP status.
+async fn refresh_status(h: &Harness, id: &str, refresh: &str, secret: Option<&str>) -> u16 {
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh),
+        ("client_id", id),
+    ];
+    if let Some(s) = secret {
+        form.push(("client_secret", s));
+    }
+    h.client
+        .post(format!("{}/token", h.base))
+        .form(&form)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn revoke_authenticates_the_client_and_only_the_issuing_client_revokes() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade(issuer.clone()).await;
+    let (conf_id, conf_secret) = register_client(&h, "client_secret_post").await;
+    let conf_secret = conf_secret.unwrap();
+    let (other_id, other_secret) = register_client(&h, "client_secret_post").await;
+    let other_secret = other_secret.unwrap();
+    let (public_id, _) = register_client(&h, "none").await;
+
+    // The token endpoint's wording for a failed client authentication.
+    let code = authorize_for_code(&h.client, &h.base, &conf_id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let token_wrong = exchange_code(
+        &h.client,
+        &h.base,
+        &conf_id,
+        &code,
+        TokenAuth::Post("stoa_s_not-the-secret"),
+    )
+    .await;
+    assert_eq!(token_wrong.status().as_u16(), 401);
+    let token_body: Value = token_wrong.json().await.unwrap();
+
+    let refresh = refresh_token_for(&h, &conf_id, Some(&conf_secret)).await;
+    let form = [("token", refresh.as_str())];
+
+    // Missing, wrong, and another client's credentials: 401 with the token
+    // endpoint's text, and the token is not revoked.
+    let mut with_id: Vec<(&str, &str)> = form.to_vec();
+    with_id.push(("client_id", conf_id.as_str()));
+    let none = revoke_with(&h, &with_id, None).await;
+    assert_eq!(none.status().as_u16(), 401, "revoke without credentials");
+    let none_body: Value = none.json().await.unwrap();
+    assert_eq!(none_body["error"], "invalid_client");
+    assert_eq!(
+        none_body["error_description"],
+        token_body["error_description"]
+    );
+
+    let mut wrong = with_id.clone();
+    wrong.push(("client_secret", "stoa_s_not-the-secret"));
+    let resp = revoke_with(&h, &wrong, None).await;
+    assert_eq!(resp.status().as_u16(), 401, "wrong secret accepted");
+
+    let mut other = with_id.clone();
+    other.push(("client_secret", other_secret.as_str()));
+    let resp = revoke_with(&h, &other, None).await;
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "another client's secret accepted"
+    );
+
+    // Registered as client_secret_post, so Basic is another method: refused,
+    // and the token survives.
+    let resp = revoke_with(&h, &form, Some((conf_id.as_str(), conf_secret.as_str()))).await;
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "Basic accepted for a client_secret_post client"
+    );
+    assert_eq!(
+        refresh_status(&h, &conf_id, &refresh, Some(&conf_secret)).await,
+        200,
+        "a refused revoke revoked the token"
+    );
+
+    // Authenticated as another confidential client: 200, but the token stays valid.
+    let refresh = refresh_token_for(&h, &conf_id, Some(&conf_secret)).await;
+    let mut as_other = vec![
+        ("token", refresh.as_str()),
+        ("client_id", other_id.as_str()),
+    ];
+    as_other.push(("client_secret", other_secret.as_str()));
+    let resp = revoke_with(&h, &as_other, None).await;
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        refresh_status(&h, &conf_id, &refresh, Some(&conf_secret)).await,
+        200,
+        "another client revoked the token"
+    );
+
+    // A public client identifies by client_id alone and may revoke only its own tokens.
+    let refresh = refresh_token_for(&h, &conf_id, Some(&conf_secret)).await;
+    let as_public = [
+        ("token", refresh.as_str()),
+        ("client_id", public_id.as_str()),
+    ];
+    let resp = revoke_with(&h, &as_public, None).await;
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        refresh_status(&h, &conf_id, &refresh, Some(&conf_secret)).await,
+        200,
+        "a public client revoked another client's token"
+    );
+
+    // The issuing client revokes: the token is refused from then on.
+    let refresh = refresh_token_for(&h, &conf_id, Some(&conf_secret)).await;
+    let mut own = vec![("token", refresh.as_str()), ("client_id", conf_id.as_str())];
+    own.push(("client_secret", conf_secret.as_str()));
+    let resp = revoke_with(&h, &own, None).await;
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        refresh_status(&h, &conf_id, &refresh, Some(&conf_secret)).await,
+        400,
+        "revoked token still accepted"
+    );
+
+    // Unknown tokens get the same 200 as a real one (no existence oracle).
+    let mut unknown = vec![("token", "no-such-token"), ("client_id", conf_id.as_str())];
+    unknown.push(("client_secret", conf_secret.as_str()));
+    let resp = revoke_with(&h, &unknown, None).await;
+    assert_eq!(resp.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn public_client_presenting_a_secret_is_refused_on_token_and_revoke() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade(issuer.clone()).await;
+    let (id, _) = register_client(&h, "none").await;
+
+    // A secret a public client was never issued is refused, not ignored.
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Post("stoa_s_x")).await;
+    assert_eq!(resp.status().as_u16(), 401, "public client secret accepted");
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["error"],
+        "invalid_client"
+    );
+
+    let refresh = refresh_token_for(&h, &id, None).await;
+    let mut form = vec![("token", refresh.as_str()), ("client_id", id.as_str())];
+    form.push(("client_secret", "stoa_s_x"));
+    let resp = revoke_with(&h, &form, None).await;
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "public client secret accepted on revoke"
+    );
+
+    // An empty secret field is the same as none: PKCE-only exchange still works.
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Post("")).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    // So is HTTP Basic with the client_id and an empty password.
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Basic("")).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let refresh = refresh_token_for(&h, &id, None).await;
+    let resp = revoke_with(&h, &[("token", refresh.as_str())], Some((id.as_str(), ""))).await;
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "empty Basic password on revoke"
+    );
+}
+
+#[tokio::test]
+async fn registration_is_rate_limited_per_source_with_retry_after() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade_with(issuer.clone(), |c| {
+        c.register_rate_per_hour = 2;
+        // The test client is the trusted proxy, so X-Forwarded-For names the source.
+        c.trusted_proxies = vec!["127.0.0.1".into()];
+    })
+    .await;
+    let register_from = |source: &'static str| {
+        h.client
+            .post(format!("{}/register", h.base))
+            .header("x-forwarded-for", source)
+            .json(&json!({"redirect_uris": ["http://localhost:8123/callback"]}))
+            .send()
+    };
+    assert_eq!(
+        register_from("198.51.100.7")
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    assert_eq!(
+        register_from("198.51.100.7")
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let limited = register_from("198.51.100.7").await.unwrap();
+    assert_eq!(
+        limited.status().as_u16(),
+        429,
+        "third registration from one source"
+    );
+    let retry: u64 = limited.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("numeric Retry-After");
+    assert!((1..=3600).contains(&retry), "Retry-After {retry}");
+    assert_eq!(
+        limited.json::<Value>().await.unwrap()["error"],
+        "rate_limited"
+    );
+
+    // Another source is not affected by that one's limit.
+    assert_eq!(
+        register_from("198.51.100.8")
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+}
+
+#[tokio::test]
+async fn registration_stops_at_the_global_client_cap() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade_with(issuer.clone(), |c| c.register_max_clients = 2).await;
+    register_client(&h, "none").await;
+    register_client(&h, "none").await;
+    let resp = h
+        .client
+        .post(format!("{}/register", h.base))
+        .json(&json!({"redirect_uris": ["http://localhost:8123/callback"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403, "registration past the cap");
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["error"],
+        "registration_closed"
     );
 }

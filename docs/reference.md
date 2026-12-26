@@ -244,6 +244,8 @@ Variables are read at start-up. Registration (keys, clients, redirects, callback
 | `STOA_STATIC_KEYS_FILE` | `<STOA_SECRETS_DIR>/static-keys.json if present` | core | Static key seed file; seeds once (see Seeding). |
 | `STOA_MACHINE_CLIENTS_FILE` | `<STOA_SECRETS_DIR>/machine-clients.json if present` | core | Machine client seed file; seeds once (see Seeding). |
 | `STOA_SEED_SERVERS_FILE` | unset | `opencode` | JSON file of OpenCode servers; seeds once (see Seeding). |
+| `STOA_REGISTER_RATE_PER_HOUR` | `30` | core | Dynamic client registrations allowed per source address per hour (429 with Retry-After beyond it). |
+| `STOA_REGISTER_MAX_CLIENTS` | `1000` | core | Cap on dynamically registered OAuth clients; registration is refused (403) at the cap. |
 | `STOA_ACCESS_TOKEN_TTL_SECS` | `300` | core | Lifetime of issued access tokens. |
 | `STOA_REFRESH_TOKEN_TTL_SECS` | `2592000` | core | Lifetime of issued refresh tokens. |
 | `STOA_LEGACY_SESSION_MODE` | `false` | core | Use stateful MCP sessions with SSE instead of stateless JSON responses. |
