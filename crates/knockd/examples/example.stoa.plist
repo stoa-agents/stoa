@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- stoa as a per-user launchd agent. Untested on macOS hardware; reports welcome.
+     Copy to ~/Library/LaunchAgents/, replace every /path/to and example value, then see
+     "Running as a service" in crates/knockd/README.md. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>example.stoa</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/stoa</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/stoa-data</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>STOA_BIND</key>
+    <string>127.0.0.1:18765</string>
+    <key>STOA_BASE_URL</key>
+    <string>http://127.0.0.1:18765</string>
+    <key>STOA_ALLOWED_HOSTS</key>
+    <string>127.0.0.1</string>
+    <key>STOA_DATA_DIR</key>
+    <string>/path/to/stoa-data</string>
+    <key>STOA_SECRETS_DIR</key>
+    <string>/path/to/stoa-secrets</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/path/to/stoa-data/stoa.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/stoa-data/stoa.err.log</string>
+</dict>
+</plist>
