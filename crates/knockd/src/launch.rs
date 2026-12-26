@@ -1056,6 +1056,7 @@ mod tests {
             spool: home.join("spool"),
             primary: true,
             on_knock: Some(p),
+            poll: None,
         };
         ensure_dirs(&ib.spool).unwrap();
         ib
