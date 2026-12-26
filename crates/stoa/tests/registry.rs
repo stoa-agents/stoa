@@ -717,8 +717,15 @@ fn every_seed_kind_follows_one_rule() {
         Some("https://api.example.test")
     );
     assert_eq!(db.list_servers().unwrap().len(), 1);
-    assert_eq!(db.list_instabox_accounts().unwrap().len(), 1);
-    assert_eq!(db.list_krino_instances().unwrap().len(), 1);
+    // InstaBox and Krino seed only in builds with those modules.
+    assert_eq!(
+        db.list_instabox_accounts().unwrap().len(),
+        usize::from(cfg!(feature = "instabox"))
+    );
+    assert_eq!(
+        db.list_krino_instances().unwrap().len(),
+        usize::from(cfg!(feature = "krino"))
+    );
 
     // An admin removes one row of every kind.
     registry::delete(&db, RegistryKind::StaticKey, "agent").unwrap();
@@ -772,7 +779,7 @@ fn module_toggles_do_not_block_the_settings_seed() {
         "wss://signal.example.test/v1",
     );
     let db = Db::open(&cfg.db_path()).unwrap();
-    registry::set_module_enabled(&db, "openbot", false).unwrap();
+    registry::set_module_enabled(&db, "opencode", false).unwrap();
     registry::seed(&db, &cfg).unwrap();
     assert_eq!(
         db.setting("openbot_api_url").as_deref(),

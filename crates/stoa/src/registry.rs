@@ -24,7 +24,9 @@ use crate::db::Db;
 use crate::instabox::{normalize_api_base_url, validate_account_name};
 #[cfg(feature = "krino")]
 use crate::krino::{normalize_base_url, validate_instance_name};
-use crate::opencode::{OcError, normalize_server_url, validate_credential_ref};
+#[cfg(any(feature = "instabox", feature = "krino"))]
+use crate::opencode::validate_credential_ref;
+use crate::opencode::{OcError, normalize_server_url};
 use crate::util::{now_secs, random_token, sha256_hex};
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
