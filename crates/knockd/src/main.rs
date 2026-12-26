@@ -23,7 +23,7 @@
 mod launch;
 
 use launch::OnKnock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,42 @@ struct Config {
     /// Launch profile of the primary inbox (see `launch.rs`); optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_knock: Option<OnKnock>,
+    /// Polling mode for the primary inbox (see `Poll`); absent = webhook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poll: Option<Poll>,
+}
+
+/// Polling mode for an inbox that cannot accept a push. `serve` asks the
+/// server for pending knocks over an outbound MCP call (`knock.inbox`) and
+/// acknowledges what it has spooled. While knocks keep arriving the wait is
+/// `interval_secs`; each empty or failed poll doubles it, up to
+/// `max_backoff_secs`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Poll {
+    #[serde(default = "default_poll_interval")]
+    interval_secs: u64,
+    #[serde(default = "default_poll_max_backoff")]
+    max_backoff_secs: u64,
+}
+
+fn default_poll_interval() -> u64 {
+    30
+}
+
+fn default_poll_max_backoff() -> u64 {
+    300
+}
+
+impl Poll {
+    fn validate(&self) -> R<()> {
+        if self.interval_secs == 0 {
+            return Err("poll.interval_secs must be at least 1".into());
+        }
+        if self.max_backoff_secs < self.interval_secs {
+            return Err("poll.max_backoff_secs must be at least poll.interval_secs".into());
+        }
+        Ok(())
+    }
 }
 
 /// Config entry for an additional inbox. A `callback_url` override must have
@@ -96,6 +132,9 @@ struct ExtraInbox {
     spool_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subscription_id: Option<String>,
+    /// Polling mode for this inbox (see `Poll`); absent = webhook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poll: Option<Poll>,
 }
 
 /// One effective inbox (the legacy single label is the first element).
@@ -107,6 +146,7 @@ struct Inbox {
     spool: PathBuf,
     primary: bool,
     on_knock: Option<OnKnock>,
+    poll: Option<Poll>,
 }
 
 /// Labels become directory names: letters, digits, `_`, `-` and inner dots
@@ -226,6 +266,7 @@ fn inboxes_split(home: &Path, cfg: &Config) -> (Vec<Inbox>, Vec<(String, String)
         spool: home.join("spool"),
         primary: true,
         on_knock: cfg.on_knock.clone(),
+        poll: cfg.poll.clone(),
     }];
     let mut bad = Vec::new();
     for x in &cfg.inboxes {
@@ -269,6 +310,7 @@ fn inboxes_split(home: &Path, cfg: &Config) -> (Vec<Inbox>, Vec<(String, String)
                 spool,
                 primary: false,
                 on_knock: x.on_knock.clone(),
+                poll: x.poll.clone(),
             })
         })();
         match built {
@@ -914,19 +956,30 @@ fn cmd_login(home: &Path, opts: &HashMap<String, String>) -> R<()> {
 
 /// Claim labels (backend `mcp-events`) with the stored token: HTTP only,
 /// never a browser. Returns the per-inbox failures.
+/// The server backend a label is claimed with: `inbox` for a polling
+/// inbox (knocks are stored for `knock.inbox`), `mcp-events` otherwise.
+fn backend_of(ib: &Inbox) -> &'static str {
+    if ib.poll.is_some() {
+        "inbox"
+    } else {
+        "mcp-events"
+    }
+}
+
 fn claim_labels(home: &Path, cfg: &Config, only: Option<&str>) -> Vec<(String, String)> {
     let (list, mut errors) = inboxes_split(home, cfg);
     for ib in list
         .into_iter()
         .filter(|i| only.is_none_or(|o| i.label == o))
     {
+        let backend = backend_of(&ib);
         match call_tool(
             home,
             cfg,
             "knock.register_subscriber",
-            json!({"label": ib.label, "backend": "mcp-events"}),
+            json!({"label": ib.label, "backend": backend}),
         ) {
-            Ok(r) => println!("label {} claimed with backend mcp-events: {r}", ib.label),
+            Ok(r) => println!("label {} claimed with backend {backend}: {r}", ib.label),
             Err(e) => errors.push((ib.label, e)),
         }
     }
@@ -1098,6 +1151,10 @@ fn cmd_subscribe(home: &Path) -> R<()> {
     require_session(home, &cfg)?;
     let (list, mut errors) = inboxes_split(home, &cfg);
     for ib in list {
+        if ib.poll.is_some() {
+            println!("{} polls the server; no subscription", ib.label);
+            continue;
+        }
         match subscribe(home, &cfg, &ib) {
             Ok(res) => println!("subscribed {}: {res}", ib.label),
             Err(e) => errors.push((ib.label, e)),
@@ -1164,6 +1221,9 @@ fn build_routes(home: &Path, cfg: &Config) -> R<Vec<Route>> {
             };
             ensure_dirs(&ib.spool)?;
             confine(home, &ib.spool)?; // re-check after creating
+            if let Some(p) = &ib.poll {
+                p.validate()?;
+            }
             Ok(Route {
                 inbox: ib.clone(),
                 secret,
@@ -1353,7 +1413,11 @@ fn cmd_serve(home: &Path, opts: &HashMap<String, String>) -> R<()> {
 
     if !opts.contains_key("no-subscribe") {
         let (h, c) = (home.to_path_buf(), cfg.clone());
-        let inboxes: Vec<Inbox> = routes.iter().map(|r| r.inbox.clone()).collect();
+        let inboxes: Vec<Inbox> = routes
+            .iter()
+            .filter(|r| r.inbox.poll.is_none())
+            .map(|r| r.inbox.clone())
+            .collect();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(1));
             for ib in inboxes {
@@ -1403,6 +1467,29 @@ fn cmd_serve(home: &Path, opts: &HashMap<String, String>) -> R<()> {
         });
     }
 
+    {
+        // One poll loop per polling label, started as labels appear (a
+        // config reload can add one) and kept for the life of serve.
+        let (h, s) = (home.to_path_buf(), shared.clone());
+        std::thread::spawn(move || {
+            let mut started: HashSet<String> = HashSet::new();
+            loop {
+                let polled: Vec<String> = read_routes(&s)
+                    .iter()
+                    .filter(|r| r.inbox.poll.is_some())
+                    .map(|r| r.inbox.label.clone())
+                    .collect();
+                for label in polled {
+                    if started.insert(label.clone()) {
+                        let (h, s) = (h.clone(), s.clone());
+                        std::thread::spawn(move || poll_loop(h, s, label));
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(POLL_RECHECK_SECS));
+            }
+        });
+    }
+
     let json_header =
         tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
     for mut req in server.incoming_requests() {
@@ -1440,6 +1527,109 @@ fn cmd_serve(home: &Path, opts: &HashMap<String, String>) -> R<()> {
         );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- poll
+
+/// Most knocks fetched per poll. A full batch is followed by another poll
+/// at once.
+const POLL_BATCH: i64 = 50;
+/// How often a poll loop re-reads the routes (a label may have been removed
+/// or switched to polling by a config reload).
+const POLL_RECHECK_SECS: u64 = 5;
+
+/// The wait after a poll. A productive poll (knocks arrived) resets to the
+/// base interval; an empty or failed one doubles the current wait, capped at
+/// `max_backoff_secs`.
+fn next_wait(current: u64, p: &Poll, productive: bool) -> u64 {
+    if productive {
+        return p.interval_secs;
+    }
+    current
+        .max(p.interval_secs)
+        .saturating_mul(2)
+        .min(p.max_backoff_secs)
+        .max(p.interval_secs)
+}
+
+/// One poll of an inbox: list its unread knocks, spool each one, then
+/// acknowledge the ids. A crash between spooling and acknowledging
+/// redelivers the knock next time, and `spool` recognises it, so it is never
+/// spooled twice. Returns (newly spooled, batch was full).
+fn poll_once(home: &Path, cfg: &Config, ib: &Inbox) -> R<(usize, bool)> {
+    ensure_dirs(&ib.spool)?;
+    let listed = call_tool(
+        home,
+        cfg,
+        "knock.inbox",
+        json!({"label": ib.label, "limit": POLL_BATCH}),
+    )?;
+    let listed: Value = serde_json::from_str(&listed).ctx("knock.inbox reply")?;
+    let messages = listed["messages"].as_array().cloned().unwrap_or_default();
+    let mut handled = Vec::with_capacity(messages.len());
+    let mut fresh = 0;
+    for m in &messages {
+        let id = m["event_id"]
+            .as_str()
+            .ok_or("knock.inbox message without event_id")?;
+        // The same shape a webhook delivery has, so `wait`, `launch` and
+        // `members` treat both the same.
+        let body = json!({
+            "eventId": id,
+            "name": "knock.message",
+            "timestamp": m["received_at"].to_string(),
+            "data": m["envelope"],
+            "cursor": null,
+        });
+        if spool(&ib.spool, id, &body)? {
+            fresh += 1;
+        }
+        handled.push(id.to_string());
+    }
+    if !handled.is_empty() {
+        call_tool(
+            home,
+            cfg,
+            "knock.inbox",
+            json!({"label": ib.label, "ack": handled, "limit": 1}),
+        )?;
+    }
+    Ok((fresh, messages.len() as i64 >= POLL_BATCH))
+}
+
+/// The poll loop of one label, run by `serve` for the life of the process.
+/// Settings come from the live routes, so a config reload applies on the
+/// next poll; a label that is no longer polled idles until it is again.
+fn poll_loop(home: PathBuf, shared: SharedRoutes, label: String) {
+    let mut wait = 0;
+    loop {
+        let found = read_routes(&shared)
+            .iter()
+            .find(|r| r.inbox.label == label)
+            .and_then(|r| Some((r.inbox.clone(), r.inbox.poll.clone()?)));
+        let Some((ib, p)) = found else {
+            std::thread::sleep(Duration::from_secs(POLL_RECHECK_SECS));
+            continue;
+        };
+        let (productive, more) =
+            match load_config(&home).and_then(|cfg| poll_once(&home, &cfg, &ib)) {
+                Ok((fresh, full)) => {
+                    if fresh > 0 {
+                        log(&home, &format!("polled {label}: {fresh} new knock(s)"));
+                    }
+                    (fresh > 0 || full, full)
+                }
+                Err(e) => {
+                    log(&home, &format!("poll {label} failed: {e}"));
+                    (false, false)
+                }
+            };
+        wait = next_wait(wait, &p, productive);
+        if more {
+            continue;
+        }
+        std::thread::sleep(Duration::from_secs(wait));
+    }
 }
 
 // ---------------------------------------------------------------- wait
@@ -1605,6 +1795,12 @@ fn cmd_status(home: &Path) -> R<()> {
             count(&ib.spool.join("new")),
             count(&ib.spool.join("done")),
         );
+        if let Some(p) = &ib.poll {
+            println!(
+                "    delivery:     poll every {}s, idle backoff up to {}s",
+                p.interval_secs, p.max_backoff_secs
+            );
+        }
         if let Some(p) = &ib.on_knock {
             println!(
                 "    on_knock:     members {:?}, cli {}, mode {}, cwd {}",
@@ -1779,6 +1975,10 @@ fn cmd_doctor(home: &Path, opts: &HashMap<String, String>) -> R<()> {
     }
     let mut failed = 0;
     for ib in list.iter().filter(|i| only.is_none_or(|o| i.label == o)) {
+        if ib.poll.is_some() {
+            println!("skip  {}  polling mode: no callback to probe", ib.label);
+            continue;
+        }
         let probe = load_secret(&ib.secret_path)
             .map(|(_, secret)| probe_callback(&ib.callback_url, &secret))
             .unwrap_or_else(|e| Probe::Rejected(format!("cannot read secret: {e}")));
@@ -1816,13 +2016,18 @@ fn register_inbox(home: &Path, ib: &Inbox) -> R<()> {
     }
     require_session(home, &cfg)
         .map_err(|e| format!("inbox {} added locally but not registered: {e}", ib.label))?;
+    let backend = backend_of(ib);
     let r = call_tool(
         home,
         &cfg,
         "knock.register_subscriber",
-        json!({"label": ib.label, "backend": "mcp-events"}),
+        json!({"label": ib.label, "backend": backend}),
     )?;
-    println!("label {} claimed with backend mcp-events: {r}", ib.label);
+    println!("label {} claimed with backend {backend}: {r}", ib.label);
+    if ib.poll.is_some() {
+        println!("{} is polled by `knockd serve`; no subscription", ib.label);
+        return Ok(());
+    }
     let (_, secret) = load_secret(&ib.secret_path)?;
     let local = format!("http://{}/knock/{}", cfg.listen, ib.label);
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -2335,5 +2540,54 @@ mod tests {
         } else {
             eprintln!("skipped: could not create a junction/symlink here");
         }
+    }
+
+    #[test]
+    fn poll_settings_default_and_reject_nonsense() {
+        let p: Poll = serde_json::from_str("{}").unwrap();
+        assert_eq!((p.interval_secs, p.max_backoff_secs), (30, 300));
+        assert!(p.validate().is_ok());
+        let zero: Poll = serde_json::from_str(r#"{"interval_secs":0}"#).unwrap();
+        assert!(zero.validate().is_err());
+        let inverted: Poll =
+            serde_json::from_str(r#"{"interval_secs":60,"max_backoff_secs":30}"#).unwrap();
+        assert!(inverted.validate().is_err());
+    }
+
+    #[test]
+    fn backoff_doubles_while_idle_resets_on_knock_and_is_capped() {
+        let p = Poll {
+            interval_secs: 10,
+            max_backoff_secs: 50,
+        };
+        let mut w = 0;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            w = next_wait(w, &p, false);
+            seen.push(w);
+        }
+        assert_eq!(seen, vec![20, 40, 50, 50, 50]);
+        assert_eq!(
+            next_wait(40, &p, true),
+            10,
+            "a knock resets to the interval"
+        );
+        assert_eq!(next_wait(0, &p, false), 20);
+    }
+
+    #[test]
+    fn polled_inbox_is_claimed_with_the_inbox_backend() {
+        let (home, routes) = setup("poll-backend", &[]);
+        let mut cfg = load_config(&home).unwrap();
+        cfg.poll = Some(Poll {
+            interval_secs: 5,
+            max_backoff_secs: 60,
+        });
+        let (list, _) = inboxes_split(&home, &cfg);
+        assert_eq!(backend_of(&list[0]), "inbox");
+        cfg.poll = None;
+        let (list, _) = inboxes_split(&home, &cfg);
+        assert_eq!(backend_of(&list[0]), "mcp-events");
+        assert_eq!(routes.len(), 1);
     }
 }

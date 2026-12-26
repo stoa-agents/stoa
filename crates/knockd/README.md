@@ -53,6 +53,24 @@ Labels are directory names: letters, digits, `_`, `-` and inner dots, no reserve
 
 Routing: `POST /knock/<label>` is verified with that label's secret; unknown labels get 404, a wrong secret 401. The primary's configured callback path keeps working. `knockd wait --label codex` only consumes that inbox's spool.
 
+## Polling mode
+
+For a participant that cannot accept an inbound connection or a push (no reachable address, a restrictive network, a short-lived process), set `poll` on the inbox instead of a callback. `serve` then asks the server for the label's unread knocks over an outbound MCP call (`knock.inbox`), spools each one in the usual shape, and acknowledges the ids it has spooled. Nothing is subscribed and no callback is used, so no tunnel is needed for that label.
+
+```json
+{ "server": "https://stoa.example.com", "label": "worker.claude",
+  "callback_url": "https://host/knock", "listen": "127.0.0.1:8787",
+  "poll": { "interval_secs": 30, "max_backoff_secs": 300 } }
+```
+
+- `interval_secs` (default 30, at least 1) is the wait while knocks keep arriving. A poll that finds knocks, or a full batch, resets to it.
+- `max_backoff_secs` (default 300, at least `interval_secs`) caps the wait. Each empty or failed poll doubles the wait up to this cap, so a knock that arrives after a long idle can take up to `max_backoff_secs` to be picked up.
+- Acknowledgement happens after the spool write. A crash in between redelivers the knock on the next poll, and the spool recognises it, so it is not spooled twice. A knock whose ack keeps failing stays unread on the server and is offered again.
+- The label is claimed with backend `inbox` (`knockd login`, `claim`, or `inbox add` do this), not `mcp-events`. Switching an existing webhook label to polling leaves its old subscription in place on the server; remove it there before relying on polling alone.
+- Settings are read on each poll, so a config reload applies to the next one. A polled knock has no webhook signature; the authenticated MCP call is its edge, and the `on_knock.members` check still applies to `from.label`.
+
+`knockd status` shows the delivery mode of each inbox, and `knockd doctor` skips polling inboxes because there is no callback to probe.
+
 ## On-knock launch hook
 
 Optional, per inbox. With no `on_knock` profile nothing changes. Trust model: **guard the edge, trust the mesh**. The webhook HMAC and the profile's `members` list (checked against the envelope's `from.label`) are the strict checks; a sender not in `members` gets HTTP 403 and the knock is not spooled. A knock that passes both is trusted: it may choose cwd, CLI, mode, session and permission mode, and the profile only supplies defaults. Knock text is the sender's request, not a system instruction; the launched prompt frames it that way.
