@@ -29,6 +29,8 @@ pub const KINDS: &[&str] = &["bug", "gap", "feature", "other"];
 pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_BODY_BYTES: usize = 8 * 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(3600);
+/// Upper bound on clients tracked by the rate limiter at once.
+const MAX_TRACKED_CLIENTS: usize = 4096;
 
 #[derive(Debug)]
 pub enum FeedbackError {
@@ -235,23 +237,25 @@ impl FeedbackService {
     ) -> Result<Value, FeedbackError> {
         let target = self.target.as_ref().ok_or(FeedbackError::Disabled)?;
         self.check_rate(client)?;
+        // Invisible format characters (zero-width joiners and the like) could
+        // split a secret so the content check misses it; drop them first.
+        let input = IssueInput {
+            kind: input.kind,
+            title: strip_invisible(&input.title),
+            body: strip_invisible(&input.body),
+        };
         validate(&input)?;
         if let Some(class) = content_hit(&input.title).or_else(|| content_hit(&input.body)) {
             return Err(FeedbackError::Refused(class));
         }
-        let body = format!(
+        let title = neutralize_links(&input.title);
+        let body = neutralize_links(&format!(
             "Kind: {}\n\n{}\n\n---\nFiled through the Stoa feedback tool.",
             input.kind, input.body
-        );
+        ));
         let issue = self
             .transport
-            .create_issue(
-                &target.api_base,
-                &target.repo,
-                &target.token,
-                &input.title,
-                &body,
-            )
+            .create_issue(&target.api_base, &target.repo, &target.token, &title, &body)
             .await
             .map_err(FeedbackError::Upstream)?;
         Ok(json!({
@@ -264,6 +268,17 @@ impl FeedbackService {
     fn check_rate(&self, client: &str) -> Result<(), FeedbackError> {
         let now = Instant::now();
         let mut rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound memory: once the map is large, drop every client whose window
+        // has fully expired (they would start from an empty window anyway).
+        if rate.len() >= MAX_TRACKED_CLIENTS {
+            rate.retain(|_, h| {
+                h.back()
+                    .is_some_and(|t| now.duration_since(*t) <= RATE_WINDOW)
+            });
+            if rate.len() >= MAX_TRACKED_CLIENTS && !rate.contains_key(client) {
+                return Err(FeedbackError::RateLimited);
+            }
+        }
         let hits = rate.entry(client.to_string()).or_default();
         while hits
             .front()
@@ -277,6 +292,47 @@ impl FeedbackService {
         hits.push_back(now);
         Ok(())
     }
+}
+
+/// Remove zero-width and other invisible format characters.
+fn strip_invisible(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+            )
+        })
+        .collect()
+}
+
+/// Keep GitHub from notifying anyone or auto-linking other issues: an `@name`
+/// mention and a `#123` or `GH-123` reference each get a zero-width space
+/// after the marker, so the text reads the same but does not resolve.
+fn neutralize_links(text: &str) -> String {
+    const ZWSP: char = '\u{200B}';
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, c) in chars.iter().enumerate() {
+        out.push(*c);
+        let next = chars.get(i + 1).copied().unwrap_or(' ');
+        let marker = match c {
+            '@' => next.is_ascii_alphanumeric(),
+            '#' => next.is_ascii_digit(),
+            '-' => {
+                next.is_ascii_digit()
+                    && i >= 2
+                    && chars[i - 2].eq_ignore_ascii_case(&'g')
+                    && chars[i - 1].eq_ignore_ascii_case(&'h')
+            }
+            _ => false,
+        };
+        if marker {
+            out.push(ZWSP);
+        }
+    }
+    out
 }
 
 fn validate(input: &IssueInput) -> Result<(), FeedbackError> {
@@ -512,6 +568,48 @@ mod tests {
         assert_eq!(content_hit("see C:\\Users\\Public\\x"), None);
         assert_eq!(content_hit("see /Users/Shared/x"), None);
         assert_eq!(content_hit("plain text, no @ sign"), None);
+    }
+
+    #[test]
+    fn mentions_and_issue_references_are_neutralized() {
+        let out =
+            neutralize_links("cc @someone, see #12, GH-34 and org/repo#5; a@b stays text-ish");
+        for raw in ["@someone", "#12", "GH-34", "repo#5", "@b"] {
+            assert!(!out.contains(raw), "{raw} survived in {out:?}");
+        }
+        assert_eq!(
+            strip_invisible(&out),
+            "cc @someone, see #12, GH-34 and org/repo#5; a@b stays text-ish"
+        );
+        assert_eq!(
+            neutralize_links("plain - dash # heading"),
+            "plain - dash # heading"
+        );
+    }
+
+    #[test]
+    fn invisible_characters_cannot_split_a_secret() {
+        let token = format!("{}{}\u{200B}{}", "ghp_", "a".repeat(20), "a".repeat(16));
+        assert!(content_hit(&token).is_none(), "precondition: split evades");
+        assert_eq!(content_hit(&strip_invisible(&token)), Some("secret"));
+    }
+
+    #[test]
+    fn rate_map_stays_bounded() {
+        let svc = FeedbackService {
+            target: None,
+            transport: Arc::new(NoTransport),
+            rate_per_hour: 1,
+            rate: Mutex::new(HashMap::new()),
+        };
+        let mut refused = 0;
+        for i in 0..(MAX_TRACKED_CLIENTS + 50) {
+            if svc.check_rate(&format!("c{i}")).is_err() {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 50);
+        assert!(svc.rate.lock().unwrap().len() <= MAX_TRACKED_CLIENTS);
     }
 
     #[test]

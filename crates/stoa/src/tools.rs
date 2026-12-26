@@ -2092,9 +2092,131 @@ Feedback
 /// grow unbounded.
 pub const MAX_GUIDANCE_BYTES: usize = 64 * 1024;
 
+/// One named section of the house rules: a heading line and the body below
+/// it, as byte offsets into the text. Text before the first heading is the
+/// preamble and belongs to no section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuidanceSection {
+    pub name: String,
+    /// Start of the heading line.
+    pub start: usize,
+    /// Start of the body (just past the heading line).
+    pub body: usize,
+    /// End of the section: the next heading's start, or the end of the text.
+    pub end: usize,
+}
+
+/// Split the house rules into named sections. A heading is a non-empty
+/// line that follows a blank line, does not start with `-` or whitespace,
+/// and is followed by a non-blank line. That matches the plain-text layout
+/// of `GUIDANCE_TEXT`, so the full text never needs markup.
+pub(crate) fn guidance_sections(text: &str) -> Vec<GuidanceSection> {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        lines.push((offset, line.trim_end_matches(['\r', '\n'])));
+        offset += line.len();
+    }
+    let is_heading = |i: usize| {
+        let line = lines[i].1;
+        i > 0
+            && lines[i - 1].1.trim().is_empty()
+            && !line.trim().is_empty()
+            && !line.starts_with(['-', ' ', '\t'])
+            && lines
+                .get(i + 1)
+                .is_some_and(|(_, next)| !next.trim().is_empty())
+    };
+    let headings: Vec<usize> = (0..lines.len()).filter(|&i| is_heading(i)).collect();
+    headings
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| GuidanceSection {
+            name: lines[i].1.trim().to_string(),
+            start: lines[i].0,
+            body: lines[i + 1].0,
+            end: headings
+                .get(k + 1)
+                .map_or(text.len(), |&next| lines[next].0),
+        })
+        .collect()
+}
+
+fn find_guidance_section<'a>(
+    sections: &'a [GuidanceSection],
+    name: &str,
+) -> Result<&'a GuidanceSection, String> {
+    let wanted = name.trim();
+    sections
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(wanted))
+        .ok_or_else(|| {
+            let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
+            let listed = if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            };
+            format!("unknown guidance section '{wanted}'; sections: {listed}")
+        })
+}
+
+/// Replace the body under one section heading and leave every other
+/// section byte-identical. The heading line stays. The replacement must
+/// not add or remove a heading, so the section list is the same afterwards.
+pub(crate) fn guidance_replace_section(
+    current: &str,
+    section: &str,
+    body: &str,
+) -> Result<String, String> {
+    let body = body.trim();
+    if body.is_empty() {
+        return Err("section text must not be empty".into());
+    }
+    let sections = guidance_sections(current);
+    let target = find_guidance_section(&sections, section)?;
+    let mut out = String::with_capacity(current.len() + body.len());
+    out.push_str(&current[..target.body]);
+    out.push_str(body);
+    if target.end < current.len() {
+        out.push_str("\n\n");
+        out.push_str(&current[target.end..]);
+    }
+    let names = |s: &[GuidanceSection]| s.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    if names(&guidance_sections(&out)) != names(&sections) {
+        return Err(
+            "section text must not contain a heading (a line after a blank line that does not start with '-')"
+                .into(),
+        );
+    }
+    if out.len() > MAX_GUIDANCE_BYTES {
+        return Err(format!(
+            "guidance text would be {} bytes; the cap is {MAX_GUIDANCE_BYTES}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuidanceParams {
+    /// Optional section name (a heading of the house rules, case-insensitive).
+    /// Omit it to read the full text.
+    #[serde(default)]
+    pub section: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GuidanceUpdateParams {
     /// The complete replacement house-rules text (not a diff or append).
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuidanceSectionUpdateParams {
+    /// The section heading to replace (case-insensitive).
+    pub section: String,
+    /// The new body for that section; its heading line is kept.
     pub text: String,
 }
 
@@ -2110,11 +2232,11 @@ impl StoaServer {
     // ---------- general module (no feature gate, no module scope) ----------
     #[tool(
         name = "general.guidance",
-        description = "Return the shared coordination house rules for every participant on this surface. No arguments. Call this first if you are new here: it covers identity, how to reach each kind of participant, assignment etiquette (acknowledge, estimate, check in), and the bounded-retry rule. The text is live state, updatable via general.guidance_update; the result's structured content carries the full text plus its version and last updater. Available to any authenticated participant; no module scope required."
+        description = "Return the shared coordination house rules for every participant on this surface. Optional `section`: the name of one section (a heading such as 'Assignments'), returning only that section; omit it for the full text. Call this first if you are new here: it covers identity, how to reach each kind of participant, assignment etiquette (acknowledge, estimate, check in), and the bounded-retry rule. The text is live state, updatable via general.guidance_update (whole text) or general.guidance_section_update (one section, admins); the result's structured content carries the text plus its version and last updater. Available to any authenticated participant; no module scope required."
     )]
     async fn general_guidance(
         &self,
-        Parameters(_p): Parameters<EmptyParams>,
+        Parameters(p): Parameters<GuidanceParams>,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         // No require(): the general.* rule (auth middleware + tool
@@ -2125,6 +2247,23 @@ impl StoaServer {
             .db
             .current_guidance(GUIDANCE_TEXT)
             .map_err(|e| err(OcError::Unavailable(e.to_string())))?;
+        if let Some(name) = p.section {
+            let sections = guidance_sections(&revision.text);
+            let section =
+                find_guidance_section(&sections, &name).map_err(|m| err(OcError::Invalid(m)))?;
+            let text = revision.text[section.start..section.end]
+                .trim_end()
+                .to_string();
+            let mut result = CallToolResult::success(vec![ContentBlock::text(text.clone())]);
+            result.structured_content = Some(json!({
+                "section": section.name,
+                "text": text,
+                "version": revision.version,
+                "updated_by": revision.updated_by,
+                "updated_at": revision.updated_at,
+            }));
+            return Ok(result);
+        }
         let mut result = CallToolResult::success(vec![ContentBlock::text(revision.text.clone())]);
         // The full text rides in the structured content too:
         // some clients surface only structuredContent, and a
@@ -2166,6 +2305,46 @@ impl StoaServer {
             .update_guidance(GUIDANCE_TEXT, &p.text, &auth.principal())
             .map_err(|e| err(OcError::Unavailable(e.to_string())))?;
         ok(json!({
+            "version": revision.version,
+            "updated_by": revision.updated_by,
+            "updated_at": revision.updated_at,
+        }))
+    }
+
+    #[tool(
+        name = "general.guidance_section_update",
+        description = "Replace the body of one section of the shared coordination house rules (general.guidance) without resending the rest. `section` is the heading (case-insensitive); `text` is the new body under it, and the heading stays. Other sections are unchanged; the result is stored as a new revision in the same history as general.guidance_update. Requires the stoa.admin scope; the tool is not listed for other principals."
+    )]
+    async fn general_guidance_section_update(
+        &self,
+        Parameters(p): Parameters<GuidanceSectionUpdateParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_STOA_ADMIN)?;
+        if p.text.trim().is_empty() {
+            return Err(err(OcError::Invalid(
+                "section text must not be empty".into(),
+            )));
+        }
+        if p.text.len() > MAX_GUIDANCE_BYTES {
+            return Err(err(OcError::Invalid(format!(
+                "section text is {} bytes; the cap is {MAX_GUIDANCE_BYTES}",
+                p.text.len()
+            ))));
+        }
+        let section = p.section.clone();
+        let body = p.text.clone();
+        let outcome = self
+            .state
+            .db
+            .edit_guidance(GUIDANCE_TEXT, &auth.principal(), move |current| {
+                guidance_replace_section(current, &section, &body)
+            })
+            .map_err(|e| err(OcError::Unavailable(e.to_string())))?;
+        let revision = outcome.map_err(|m| err(OcError::Invalid(m)))?;
+        ok(json!({
+            "section": p.section.trim(),
             "version": revision.version,
             "updated_by": revision.updated_by,
             "updated_at": revision.updated_at,
@@ -4872,7 +5051,10 @@ impl ServerHandler for StoaServer {
             tools.retain(|t| t.name.contains('.'));
         }
         if !auth.has(SCOPE_STOA_ADMIN) {
-            tools.retain(|t| !t.name.starts_with("admin."));
+            tools.retain(|t| {
+                !t.name.starts_with("admin.")
+                    && !crate::auth::GUIDANCE_ADMIN_TOOLS.contains(&t.name.as_ref())
+            });
         }
         if !auth.has(SCOPE_KNOCK_SEND) {
             tools.retain(|t| !t.name.starts_with("knock."));
@@ -5036,5 +5218,77 @@ impl ServerHandler for StoaServer {
             }
         };
         result.map(CustomResult).map_err(knock_err)
+    }
+}
+
+#[cfg(test)]
+mod guidance_section_tests {
+    use super::*;
+
+    fn names(text: &str) -> Vec<String> {
+        guidance_sections(text)
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+
+    #[test]
+    fn factory_text_splits_into_its_named_sections() {
+        assert_eq!(
+            names(GUIDANCE_TEXT),
+            [
+                "Identity",
+                "Reaching others",
+                "Reach recipes",
+                "Assignments",
+                "Failure and retry",
+                "Shared test machines",
+            ]
+        );
+    }
+
+    #[test]
+    fn section_read_is_the_heading_and_its_body() {
+        let sections = guidance_sections(GUIDANCE_TEXT);
+        let s = find_guidance_section(&sections, "ASSIGNMENTS").unwrap();
+        let text = GUIDANCE_TEXT[s.start..s.end].trim_end();
+        assert!(
+            text.starts_with("Assignments\n- When you receive work"),
+            "{text}"
+        );
+        assert!(text.ends_with("then report."), "{text}");
+    }
+
+    #[test]
+    fn unknown_section_lists_the_real_ones() {
+        let err = find_guidance_section(&guidance_sections(GUIDANCE_TEXT), "Nope").unwrap_err();
+        assert!(err.contains("unknown guidance section 'Nope'"), "{err}");
+        assert!(err.contains("Identity, Reaching others"), "{err}");
+    }
+
+    #[test]
+    fn replacing_any_section_changes_only_its_body() {
+        for name in names(GUIDANCE_TEXT) {
+            let sections = guidance_sections(GUIDANCE_TEXT);
+            let s = find_guidance_section(&sections, &name).unwrap();
+            let old_body = GUIDANCE_TEXT[s.body..s.end].trim();
+            let expected = GUIDANCE_TEXT.replacen(old_body, "- Replaced.", 1);
+            let got = guidance_replace_section(GUIDANCE_TEXT, &name, "- Replaced.").unwrap();
+            assert_eq!(got, expected, "section {name}");
+            assert_eq!(names(&got), names(GUIDANCE_TEXT), "section {name}");
+        }
+    }
+
+    #[test]
+    fn replacement_body_may_not_add_a_heading() {
+        let body = "- Fine.\n\nSmuggled\n- A new section.";
+        let err = guidance_replace_section(GUIDANCE_TEXT, "Identity", body).unwrap_err();
+        assert!(err.contains("must not contain a heading"), "{err}");
+    }
+
+    #[test]
+    fn replacement_body_must_not_be_empty() {
+        let err = guidance_replace_section(GUIDANCE_TEXT, "Identity", "  \n ").unwrap_err();
+        assert!(err.contains("must not be empty"), "{err}");
     }
 }

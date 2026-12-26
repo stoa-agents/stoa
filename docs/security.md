@@ -79,8 +79,15 @@ check (`cargo test -p stoa --test docs`).
   path are refused before any upstream call, and the refusal names only the class.
   `test:feedback::content_with_secret_email_or_local_path_is_refused_upstream_never_sees_it`
   `test:lib::feedback::tests::content_rules_match_the_privacy_scan_classes`
-- Feedback submissions are rate limited per client; refused attempts count.
+- Feedback submissions are rate limited per client; refused attempts count, and
+  the limiter's memory is bounded.
   `test:feedback::rate_limit_is_enforced_per_client`
+  `test:lib::feedback::tests::rate_map_stays_bounded`
+- Feedback text is stripped of invisible characters before the content check, and
+  `@` mentions and issue references are defused before the issue is filed, so an
+  agent cannot notify arbitrary users. The issue API client never follows redirects.
+  `test:lib::feedback::tests::invisible_characters_cannot_split_a_secret`
+  `test:feedback::mentions_are_neutralized_and_redirects_are_not_followed`
 - The feedback GitHub token is read from a file at startup and is never part of an
   issue body, a tool result or debug output.
   `test:feedback::valid_submission_creates_one_issue_in_the_configured_repository`

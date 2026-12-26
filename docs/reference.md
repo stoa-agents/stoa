@@ -50,7 +50,6 @@ Every module is in the default build and can be switched on or off at runtime (`
 | `instabox.admin` | - | yes | Manage the InstaBox account registry; implies instabox. |
 | `krino.use` | `krino.admin` | yes | Use registered Krino instances. |
 | `krino.admin` | - | yes | Manage the Krino instance registry; implies krino.use. |
-| `feedback.use` | - | yes | File an issue in the operator's configured repository (feedback.file_issue). Hidden unless the feedback module is configured. |
 | `muse.chat` | - | yes | Agent subscriber surface of the muse module. |
 | `approvals.answer` | - | yes | Human-only: answer approvals. Never implied by any other scope. |
 | `stoa.admin` | - | no | Manage keys, machine clients, redirects, callback ranges, settings and modules (admin.*, admin UI). Implies no other scope. |
@@ -203,9 +202,9 @@ Scope is what a call needs. `any` means every authenticated caller. `tools/list`
 - `admin.set_disabled` (`stoa.admin`): Disable or re-enable a static key, machine client, redirect pattern or callback range without deleting it. A disabled static key is rejected on its next request; machine-client access tokens already issued live until they expire. Requires stoa.admin.
 - `admin.set_module` (`stoa.admin`): Enable or disable a module at runtime. A disabled module's tools disappear from tools/list and calls to them are refused immediately; no restart. The admin and general tools are not modules and stay available. Requires stoa.admin.
 - `admin.set_setting` (`stoa.admin`): Set or unset a server setting (openbot_api_url, openbot_signal_url). These are required to use the OpenBot module and have no defaults; they are endpoint URLs, not secrets. Takes effect on the next OpenBot call. Requires stoa.admin.
-- `feedback.file_issue` (`feedback.use`): Report a defect or gap in this service as an issue in the operator's repository. Refused if the text contains a secret, an e-mail address or a local file path. Visible only when the operator has configured feedback.
-- `general.guidance` (`any`): Return the shared coordination house rules for every participant on this surface. No arguments. Call this first if you are new here: it covers identity, how to reach each kind of participant, assignment etiquette (acknowledge, estimate, check in), and the bounded-retry rule. The text is live state, updatable via general.guidance_update; the result's structured content carries the full text plus its version and last updater. Available to any authenticated participant; no module scope required.
+- `general.guidance` (`any`): Return the shared coordination house rules for every participant on this surface. Optional `section`: the name of one section (a heading such as 'Assignments'), returning only that section; omit it for the full text. Call this first if you are new here: it covers identity, how to reach each kind of participant, assignment etiquette (acknowledge, estimate, check in), and the bounded-retry rule. The text is live state, updatable via general.guidance_update (whole text) or general.guidance_section_update (one section, admins); the result's structured content carries the text plus its version and last updater. Available to any authenticated participant; no module scope required.
 - `general.guidance_history` (`any`): Read the revision history of the shared coordination house rules (general.guidance). With no arguments, lists every revision newest first: version, updated_by, updated_at (no text). With `version`, returns that revision's full text with its version, updated_by and updated_at. Read-only: revisions are never changed. History is visible to every participant, including text that was later replaced, so never put secrets in guidance. Unknown versions are not_found. Available to any authenticated participant; no module scope required.
+- `general.guidance_section_update` (`stoa.admin`): Replace the body of one section of the shared coordination house rules (general.guidance) without resending the rest. `section` is the heading (case-insensitive); `text` is the new body under it, and the heading stays. Other sections are unchanged; the result is stored as a new revision in the same history as general.guidance_update. Requires the stoa.admin scope; the tool is not listed for other principals.
 - `general.guidance_update` (`any`): Replace the shared coordination house rules (general.guidance) with new text, effective immediately for every participant — no redeploy. The text is stored as a new revision; earlier revisions stay in the server-side history with who changed them and when. Available to any authenticated participant; no module scope required. Deliberately no approval step or content review: the discipline for when to update, and when to ask the owner first, is a norm stated in the guidance text itself. Keep the text free of real hosts, agents, people or organizations.
 
 ## Environment variables
@@ -258,10 +257,6 @@ Variables are read at start-up. Registration (keys, clients, redirects, callback
 | `STOA_SEED_INSTABOX_ACCOUNTS_FILE` | unset | `instabox` | JSON file of InstaBox accounts; seeds once (see Seeding). |
 | `STOA_SEED_KRINO_INSTANCES_FILE` | unset | `krino` | JSON file of Krino instances; seeds once (see Seeding). |
 | `STOA_KRINO_ALLOW_LOOPBACK_HTTP` | `false` | `krino` | Allow plain-HTTP loopback Krino endpoints (tests only). |
-| `STOA_FEEDBACK_REPO` | unset | `feedback` | Target repository (owner/name) for agent-filed issues; with STOA_FEEDBACK_TOKEN_FILE it enables the feedback module, unset means off. |
-| `STOA_FEEDBACK_TOKEN_FILE` | unset | `feedback` | File holding the GitHub token that files issues; read once at startup, never logged or returned. |
-| `STOA_FEEDBACK_API_BASE_URL` | `https://api.github.com` | `feedback` | GitHub API base URL; https, or http on loopback (tests only). |
-| `STOA_FEEDBACK_RATE_PER_HOUR` | `5` | `feedback` | Submissions allowed per client per hour for feedback.file_issue. |
 | `RUST_LOG` | `info` | core | Log filter (`tracing` env-filter syntax). |
 
 ## Runtime settings

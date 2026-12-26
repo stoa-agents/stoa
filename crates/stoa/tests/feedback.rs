@@ -276,3 +276,43 @@ async fn rate_limit_is_enforced_per_client() {
     assert!(v.get("error").is_none(), "{v}");
     assert_eq!(seen.seen.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn mentions_are_neutralized_and_redirects_are_not_followed() {
+    // The upstream answers 307 to a second stub: the token must not follow.
+    let (target, target_seen) = spawn_stub().await;
+    let redirect_to = format!("{target}/repos/{REPO}/issues");
+    let app = Router::new().route(
+        "/repos/{owner}/{name}/issues",
+        post(move || {
+            let loc = redirect_to.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [("location", loc)]) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirector = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let h = spawn_harness(Some((&redirector, 5))).await;
+    let (_, v) = h.file_issue(FEEDBACK, "bug", "a title", "a body").await;
+    assert_eq!(v["error"]["data"]["kind"], "unavailable", "{v}");
+    assert!(
+        target_seen.seen.lock().unwrap().is_empty(),
+        "redirect followed"
+    );
+
+    // @mentions and issue references reach the upstream defused.
+    let (stub, seen) = spawn_stub().await;
+    let h = spawn_harness(Some((&stub, 5))).await;
+    let (_, v) = h
+        .file_issue(FEEDBACK, "bug", "see #5 @victim", "cc @victim and #9")
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+    let seen = seen.seen.lock().unwrap();
+    let (_, _, body) = &seen[0];
+    let all = format!("{}{}", body["title"], body["body"]);
+    for raw in ["@victim", "#5", "#9"] {
+        assert!(!all.contains(raw), "{raw} reached the upstream: {all}");
+    }
+}

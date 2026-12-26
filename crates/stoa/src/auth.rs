@@ -14,6 +14,8 @@ use crate::util::{ct_eq, now_secs, sha256_hex};
 pub const SCOPE_USE: &str = "opencode.use";
 pub const SCOPE_ADMIN: &str = "opencode.admin";
 pub const ADMIN_TOOLS: &[&str] = &["add_server", "update_server", "remove_server"];
+/// House-rules tools that change one section; hidden without `stoa.admin`.
+pub const GUIDANCE_ADMIN_TOOLS: &[&str] = &["general.guidance_section_update"];
 pub const SCOPE_KNOCK_SEND: &str = "knock.send";
 pub const SCOPE_KNOCK_ADMIN: &str = "knock.admin";
 pub const SCOPE_OPENBOT: &str = "openbot";
@@ -71,6 +73,8 @@ pub const SURFACE_SCOPES: &[&str] = &[
 pub fn tool_scope(tool: &str) -> Option<(&'static str, &'static str)> {
     if ADMIN_TOOLS.contains(&tool) {
         Some((SCOPE_ADMIN, "opencode.admin opencode.use"))
+    } else if GUIDANCE_ADMIN_TOOLS.contains(&tool) {
+        Some((SCOPE_STOA_ADMIN, "stoa.admin"))
     } else if tool.starts_with("general.") {
         // House-rules surface: every authenticated participant, whatever
         // module scopes they hold.
