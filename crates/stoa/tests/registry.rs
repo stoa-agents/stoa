@@ -1052,3 +1052,45 @@ async fn admin_set_scopes_writes_an_audit_row_with_actor_and_time() {
     assert_eq!(row.4, r#"["opencode.use","general.edit"]"#);
     assert!(row.5 >= before, "time recorded");
 }
+
+#[tokio::test]
+async fn admin_set_scopes_leaves_an_operator_approvals_opt_in_unchanged() {
+    let (s, dir) = spawn().await;
+    s.admin(
+        "admin.create_static_key",
+        json!({"name": "owner", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    // The opt-in is operator-only (seed file or CLI); simulate it in the database.
+    let conn = rusqlite::Connection::open(dir.join("data/stoa.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE static_keys SET scopes=?1, approvals_answer=1 WHERE name='owner'",
+        [r#"["opencode.use","approvals.answer"]"#],
+    )
+    .unwrap();
+    let set = s
+        .admin(
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "owner", "scopes": ["general.edit"]}),
+        )
+        .await;
+    assert_eq!(set["scopes"], json!(["general.edit", "approvals.answer"]));
+    let (scopes, flag): (String, i64) = conn
+        .query_row(
+            "SELECT scopes, approvals_answer FROM static_keys WHERE name='owner'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(scopes, r#"["general.edit","approvals.answer"]"#);
+    assert_eq!(flag, 1);
+    // Asking for it is still refused, held or not.
+    let (_, v) = s
+        .tool(
+            ROOT,
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "owner", "scopes": ["approvals.answer"]}),
+        )
+        .await;
+    assert!(v.to_string().contains("approvals.answer"), "{v}");
+}

@@ -520,8 +520,8 @@ fn scope_form(csrf: &str, kind: ScopeKind, id: &str, held: &[String]) -> String 
     }
     if held.iter().any(|h| h.as_str() == SCOPE_APPROVALS_ANSWER) {
         s.push_str(
-            "<p class=\"warn\">Holds approvals.answer (an operator opt-in). It cannot be granted here, \
-             and saving this form removes it.</p>",
+            "<p class=\"warn\">Holds approvals.answer (an operator opt-in). It cannot be granted or \
+             removed here; saving this form leaves it as it is.</p>",
         );
     }
     s.push_str("<button>Save scopes</button></form></details>");

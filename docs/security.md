@@ -73,10 +73,13 @@ check (`cargo test -p stoa --test docs`).
   (`admin.set_scopes`, or the scope checkboxes on the admin UI registries page,
   which call the same function). Unknown scopes and `approvals.answer` are
   refused and change nothing; removing `stoa.admin` from the last active admin
-  credential is refused; every change is audited with actor and time.
+  credential is refused; every change is audited with actor and time. An
+  `approvals.answer` opt-in the operator set stays exactly as it is: this path
+  can neither grant nor remove it.
   `test:registry::admin_set_scopes_refuses_unknown_scopes_and_approvals_answer_and_changes_nothing`
   `test:registry::admin_set_scopes_keeps_the_last_admin_credential_an_admin`
   `test:registry::admin_set_scopes_writes_an_audit_row_with_actor_and_time`
+  `test:registry::admin_set_scopes_leaves_an_operator_approvals_opt_in_unchanged`
 - A static key's scope change applies on its next request. A machine client's
   applies to tokens issued afterwards; an access token already issued keeps its
   scopes until it expires.
@@ -88,6 +91,7 @@ check (`cargo test -p stoa --test docs`).
   `test:admin_ui::scope_form_post_needs_the_csrf_token_and_a_same_origin_request`
   `test:admin_ui::scope_form_refuses_a_session_whose_credential_lost_stoa_admin`
   `test:admin_ui::scope_form_post_with_csrf_changes_the_scopes_and_shows_the_result`
+  `test:admin_ui::scope_form_escapes_participant_names_and_keeps_an_approvals_opt_in`
 - OpenBot operations are denied by default: a pinned host with no grant for the
   caller (an empty database, a host seeded without operations, another client's
   grant) shows and runs no operations tool, and an unreadable policy database

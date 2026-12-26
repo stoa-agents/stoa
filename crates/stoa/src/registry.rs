@@ -1109,9 +1109,11 @@ impl ScopeKind {
 
 /// Replace a static key's or machine client's scopes with `scopes`, the full
 /// new list (empty means opencode.use, as at creation). The creation rules
-/// apply: `approvals.answer` is refused and its opt-in flag is cleared, and the
-/// last active credential holding `stoa.admin` cannot give it up. The change
-/// and its audit row (actor, time, old and new list) commit together.
+/// apply: `approvals.answer` in `scopes` is refused, and the last active
+/// credential holding `stoa.admin` cannot give it up. A credential the operator
+/// opted in to `approvals.answer` keeps that scope and its flag untouched:
+/// this path can neither grant nor remove it. The change and its audit row
+/// (actor, time, old and new list) commit together.
 pub fn set_scopes(
     db: &Db,
     actor: &str,
@@ -1127,24 +1129,31 @@ pub fn set_scopes(
         ScopeKind::StaticKey => ("static_keys", "name"),
         ScopeKind::MachineClient => ("machine_clients", "client_id"),
     };
-    let new_json = scopes_json(&scopes);
     let now = now_secs();
     let mut conn = db.conn();
     let tx = conn.transaction().map_err(unavailable)?;
-    let old_json: String = tx
+    let (old_json, opted_in): (String, bool) = tx
         .query_row(
-            &format!("SELECT scopes FROM {table} WHERE {column}=?1"),
+            &format!("SELECT scopes, approvals_answer FROM {table} WHERE {column}=?1"),
             params![id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
         )
         .optional()
         .map_err(unavailable)?
         .ok_or_else(|| OcError::NotFound(format!("{id} is not registered")))?;
-    // The new list never contains approvals.answer, so the opt-in is cleared.
+    // The caller's list never carries approvals.answer; an operator opt-in
+    // already held (scope and flag) is carried over unchanged.
+    let mut scopes = scopes;
+    if opted_in
+        && scopes_from(old_json.clone())
+            .iter()
+            .any(|s| s == SCOPE_APPROVALS_ANSWER)
+    {
+        scopes.push(SCOPE_APPROVALS_ANSWER.into());
+    }
+    let new_json = scopes_json(&scopes);
     tx.execute(
-        &format!(
-            "UPDATE {table} SET scopes=?1, approvals_answer=0, updated_at=?2 WHERE {column}=?3"
-        ),
+        &format!("UPDATE {table} SET scopes=?1, updated_at=?2 WHERE {column}=?3"),
         params![new_json, now, id],
     )
     .map_err(unavailable)?;

@@ -34,7 +34,7 @@ pub struct SetScopesParams {
     pub id: String,
     /// The complete new scope list; it replaces the current one, so a scope
     /// left out is revoked. Empty means opencode.use. approvals.answer is never
-    /// grantable here.
+    /// grantable here; an opt-in already held is kept as it is.
     #[serde(default)]
     pub scopes: Vec<String>,
 }
@@ -127,7 +127,7 @@ impl StoaServer {
 
     #[tool(
         name = "admin.set_scopes",
-        description = "Replace the full scope list of a static key or machine client, so a scope left out is revoked. Validated against the known surface scopes. approvals.answer is refused and its opt-in is cleared. A static key's change applies on its next request. A machine client's change applies to access tokens issued after it; tokens already issued keep their scopes until they expire. Every change is audited with the actor and time. Requires stoa.admin."
+        description = "Replace the full scope list of a static key or machine client, so a scope left out is revoked. Validated against the known surface scopes. approvals.answer is refused; an operator opt-in already held is left unchanged (it can be neither granted nor removed here). A static key's change applies on its next request. A machine client's change applies to access tokens issued after it; tokens already issued keep their scopes until they expire. Every change is audited with the actor and time. Requires stoa.admin."
     )]
     async fn admin_set_scopes(
         &self,

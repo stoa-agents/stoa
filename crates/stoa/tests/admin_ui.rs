@@ -1132,3 +1132,47 @@ async fn scope_form_refuses_a_session_whose_credential_lost_stoa_admin() {
     assert_eq!(status, 401);
     assert_eq!(h.scopes_of("helper").await, ["opencode.use"]);
 }
+
+#[tokio::test]
+async fn scope_form_escapes_participant_names_and_keeps_an_approvals_opt_in() {
+    let h = spawn().await;
+    // Names reach the database through seed files, which are not validated like
+    // the tools' names, so a hostile one must still render inert.
+    let hostile = r#"x"><script>alert(1)</script>"#;
+    let conn = rusqlite::Connection::open(h.dir.join("data/stoa.sqlite")).unwrap();
+    for (name, scopes, opt) in [
+        (hostile, r#"["opencode.use"]"#, 0),
+        ("owner", r#"["opencode.use","approvals.answer"]"#, 1),
+    ] {
+        conn.execute(
+            "INSERT INTO static_keys(name,key_sha256,scopes,approvals_answer,disabled,created_at,updated_at) \
+             VALUES(?1,?2,?3,?4,0,1,1)",
+            rusqlite::params![name, sha256_hex(name), scopes, opt],
+        )
+        .unwrap();
+    }
+    let b = h.login(ROOT).await;
+    let (status, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert_eq!(status, 200);
+    assert!(!html.contains("<script>alert(1)"), "{html}");
+    assert!(html.contains("&lt;script&gt;alert(1)"));
+
+    // Saving the form of a holder leaves approvals.answer in place.
+    assert!(html.contains("cannot be granted or removed here"));
+    let csrf = h.csrf(&b).await;
+    let (status, _) = h
+        .set_scopes_form(
+            &b,
+            Some(&h.base),
+            &csrf,
+            "static_key",
+            "owner",
+            &["general.edit"],
+        )
+        .await;
+    assert_eq!(status, 303);
+    assert_eq!(
+        h.scopes_of("owner").await,
+        ["general.edit", "approvals.answer"]
+    );
+}
