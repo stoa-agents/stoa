@@ -2855,7 +2855,11 @@ async fn public_client_presenting_a_secret_is_refused_on_token_and_revoke() {
     assert!(resp.status().is_success(), "{}", resp.status());
     let refresh = refresh_token_for(&h, &id, None).await;
     let resp = revoke_with(&h, &[("token", refresh.as_str())], Some((id.as_str(), ""))).await;
-    assert_eq!(resp.status().as_u16(), 200, "empty Basic password on revoke");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "empty Basic password on revoke"
+    );
 }
 
 #[tokio::test]
