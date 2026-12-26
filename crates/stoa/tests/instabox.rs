@@ -15,6 +15,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post, put},
 };
 use serde_json::{Value, json};
@@ -390,4 +391,60 @@ async fn instabox_scopes_registry_and_tools() {
         .tool(USER, "instabox.get_machine", json!({"machine_id": "m_abc"}))
         .await;
     assert!(v.get("error").is_some(), "{v}");
+}
+
+#[tokio::test]
+async fn instabox_api_does_not_follow_redirects() {
+    // The target would answer the orgs call; the API answers 307 to it. A
+    // followed redirect would reach the target with the bearer token attached.
+    let hits = Arc::new(std::sync::Mutex::new(0usize));
+    let target_hits = hits.clone();
+    let target = Router::new().route(
+        "/v1/orgs",
+        get(move || {
+            let hits = target_hits.clone();
+            async move {
+                *hits.lock().unwrap() += 1;
+                Json(json!({"orgs": [{"id": "org_t", "name": "target", "kind": "workspace"}]}))
+            }
+        }),
+    );
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+    let location = format!("http://{target_addr}/v1/orgs");
+    let redirector = Router::new().route(
+        "/v1/orgs",
+        get(move || {
+            let location = location.clone();
+            async move {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [("location", location)],
+                    "moved",
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, redirector).await.unwrap() });
+
+    let h = spawn_harness(&redirect_base).await;
+    let (status, v) = h
+        .tool(
+            ADMIN,
+            "instabox.add_account",
+            json!({"name": "acct-redirect", "credential_ref": "acct-key"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let (_, v) = h.tool(USER, "instabox.list_workspaces", json!({})).await;
+    assert!(v.get("error").is_some(), "{v}");
+    assert_eq!(
+        *hits.lock().unwrap(),
+        0,
+        "a redirect was followed to the target"
+    );
 }
