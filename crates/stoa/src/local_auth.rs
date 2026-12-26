@@ -20,7 +20,7 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 
-use crate::auth::{SCOPE_APPROVALS_ANSWER, SCOPE_USE};
+use crate::auth::{SCOPE_APPROVALS_ANSWER, SCOPE_STOA_ADMIN, SCOPE_USE};
 use crate::config::Config;
 use crate::db::Db;
 use crate::registry::{self, RegistryKind};
@@ -140,8 +140,10 @@ pub async fn dummy_verify_async(password: String) {
 }
 
 /// Scopes a local account may be configured with. Defaults to `opencode.use`;
-/// `opencode.admin` only when explicitly listed; `approvals.answer` is never
-/// available to local accounts; unknown/non-compiled scopes are rejected.
+/// `opencode.admin` and `stoa.admin` only when explicitly listed (`stoa.admin`
+/// lets the account sign in to the admin UI, and OAuth never grants it, see
+/// `local_grant_scopes`); `approvals.answer` is never available to local
+/// accounts; unknown/non-compiled scopes are rejected.
 pub fn allowed_local_scopes(raw: &[String]) -> anyhow::Result<Vec<String>> {
     let facade = crate::oauth::facade_scopes();
     let mut out: Vec<String> = Vec::new();
@@ -157,7 +159,7 @@ pub fn allowed_local_scopes(raw: &[String]) -> anyhow::Result<Vec<String>> {
         if scope == SCOPE_APPROVALS_ANSWER {
             anyhow::bail!("{SCOPE_APPROVALS_ANSWER} is never grantable to local accounts");
         }
-        if !facade.contains(&scope) {
+        if !facade.contains(&scope) && scope != SCOPE_STOA_ADMIN {
             anyhow::bail!("unsupported scope for local accounts");
         }
         if !out.iter().any(|s| s == scope) {
@@ -1022,6 +1024,25 @@ mod tests {
         // Configuration rejects approvals.answer and unknown scopes.
         assert!(allowed_local_scopes(&[SCOPE_APPROVALS_ANSWER.to_string()]).is_err());
         assert!(allowed_local_scopes(&["not.a.scope".to_string()]).is_err());
+    }
+
+    #[test]
+    fn stoa_admin_is_storable_but_never_oauth_granted() {
+        // An operator may list stoa.admin for an account (admin UI sign-in).
+        assert_eq!(
+            allowed_local_scopes(&[crate::auth::SCOPE_STOA_ADMIN.to_string()]).unwrap(),
+            vec![crate::auth::SCOPE_STOA_ADMIN.to_string()]
+        );
+        // An OAuth request for it is never granted, even when stored.
+        let stored = vec![
+            SCOPE_USE.to_string(),
+            crate::auth::SCOPE_STOA_ADMIN.to_string(),
+        ];
+        let requested = vec![crate::auth::SCOPE_STOA_ADMIN.to_string()];
+        let g = local_grant_scopes(&requested, &stored);
+        assert!(g.is_empty(), "{g:?}");
+        let g = local_grant_scopes(&[], &stored);
+        assert_eq!(g, vec![SCOPE_USE.to_string()]);
     }
 
     #[cfg(feature = "krino")]

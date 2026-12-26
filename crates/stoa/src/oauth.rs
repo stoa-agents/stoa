@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::{
@@ -418,6 +419,64 @@ fn generic_invalid_credentials() -> Response {
     ))
 }
 
+/// Why a username and password did not sign in. Callers map each case to
+/// their own response.
+pub(crate) enum LocalSignInError {
+    RateLimited,
+    Invalid,
+    Server,
+}
+
+/// Rate limit, verify the password and check the account is active. Shared
+/// by the OAuth local sign-in and the admin UI sign-in. Callers check the
+/// transport and origin first.
+pub(crate) async fn verify_local_sign_in(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    username: &str,
+    password: &str,
+) -> Result<crate::db::LocalAccount, LocalSignInError> {
+    let cfg = &state.config;
+    let usernames_key: String = username
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .take(64)
+        .collect();
+    let client_key = client_ip_key(cfg, headers, peer);
+    let ip_key = format!("ip:{client_key}");
+    let identity_key = format!("id:{client_key}|{usernames_key}");
+    if !state.local_auth.limiter.reserve(&ip_key, &identity_key) {
+        return Err(LocalSignInError::RateLimited);
+    }
+    let account = match normalize_username(username) {
+        Ok(name) => match state.db.get_local_account(&name) {
+            Ok(acct) => acct,
+            Err(e) => {
+                tracing::error!("local account lookup failed: {e}");
+                return Err(LocalSignInError::Server);
+            }
+        },
+        Err(_) => None,
+    };
+    let password_ok = match &account {
+        Some(acct) => verify_password_async(password.to_string(), acct.password_hash.clone()).await,
+        None => {
+            dummy_verify_async(password.to_string()).await;
+            false
+        }
+    };
+    // The attempt was already reserved before Argon2 work; its failure
+    // count remains until expiry or a successful login for this identity.
+    let now = now_secs();
+    let acct = account
+        .filter(|a| password_ok && a.is_active(now))
+        .ok_or(LocalSignInError::Invalid)?;
+    state.local_auth.limiter.record_success(&identity_key);
+    Ok(acct)
+}
+
 /// Local username/password sign-in. POST only (credentials are never accepted
 /// in a URL/query string); requires the pending auth CSRF token, a same-origin
 /// Origin/Referer, and the trusted-proxy/TLS transport guard.
@@ -462,62 +521,31 @@ pub async fn local_login(
         let _ = state.db.delete_pending(&pending.id);
         return with_no_store(redirect_with_error(&pending, "access_denied"));
     }
-    let usernames_key: String = form
-        .username
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .take(64)
-        .collect();
-    let client_key = client_ip_key(cfg, &headers, peer);
-    let ip_key = format!("ip:{client_key}");
-    let identity_key = format!("id:{client_key}|{usernames_key}");
-    if !state.local_auth.limiter.reserve(&ip_key, &identity_key) {
-        let mut resp = oauth_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many sign-in attempts; try again later",
-        );
-        if let Ok(value) =
-            header::HeaderValue::from_str(&cfg.local_auth_window_secs.max(1).to_string())
-        {
-            resp.headers_mut().insert(header::RETRY_AFTER, value);
-        }
-        return with_no_store(resp);
-    }
-    let normalized = normalize_username(&form.username);
-    let account = match &normalized {
-        Ok(name) => match state.db.get_local_account(name) {
+    let acct =
+        match verify_local_sign_in(&state, &headers, peer, &form.username, &form.password).await {
             Ok(acct) => acct,
-            Err(e) => {
-                tracing::error!("local account lookup failed: {e}");
+            Err(LocalSignInError::RateLimited) => {
+                let mut resp = oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many sign-in attempts; try again later",
+                );
+                if let Ok(value) =
+                    header::HeaderValue::from_str(&cfg.local_auth_window_secs.max(1).to_string())
+                {
+                    resp.headers_mut().insert(header::RETRY_AFTER, value);
+                }
+                return with_no_store(resp);
+            }
+            Err(LocalSignInError::Server) => {
                 return with_no_store(oauth_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
                     "sign-in failed",
                 ));
             }
-        },
-        Err(_) => None,
-    };
-    let password_ok = match &account {
-        Some(acct) => {
-            verify_password_async(form.password.clone(), acct.password_hash.clone()).await
-        }
-        None => {
-            dummy_verify_async(form.password.clone()).await;
-            false
-        }
-    };
-    let account_ok = account
-        .as_ref()
-        .is_some_and(|a| password_ok && a.is_active(now_secs()));
-    let Some(acct) = account.filter(|_| account_ok) else {
-        // The attempt was already reserved before Argon2 work; its failure
-        // count remains until expiry or a successful login for this identity.
-        return generic_invalid_credentials();
-    };
-    state.local_auth.limiter.record_success(&identity_key);
+            Err(LocalSignInError::Invalid) => return generic_invalid_credentials(),
+        };
     let granted = local_grant_scopes(&pending.requested_scopes, &acct.allowed_scopes);
     if granted.is_empty() {
         let _ = state.db.delete_pending(&pending.id);

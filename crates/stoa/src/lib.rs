@@ -504,6 +504,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/admin/login",
             get(admin_ui::login_form).post(admin_ui::login),
         )
+        .route("/admin/login/local", post(admin_ui::local_login))
         .route("/admin/logout", post(admin_ui::logout))
         .route("/admin/act", post(admin_ui::act))
         .merge(protected);
