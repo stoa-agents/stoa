@@ -157,7 +157,7 @@ pub fn render(client: &str, md: &Metadata) -> Result<String, String> {
                 md.resource
             ));
             if md.oauth() {
-                out.push_str("Then run /mcp inside Claude Code, pick stoa and sign in.\n\n");
+                out.push_str("Then run /mcp inside Claude Code, select stoa and follow the steps in your browser to sign in.\n\n");
             }
             out.push_str("With a static key instead of OAuth:\n\n");
             out.push_str(&format!(
@@ -168,8 +168,14 @@ pub fn render(client: &str, md: &Metadata) -> Result<String, String> {
         }
         "claude.ai" => {
             out.push_str(&reach_note(md, "claude.ai"));
-            out.push_str("In claude.ai add a custom connector with this URL and leave the client id and secret empty:\n\n");
+            out.push_str("In claude.ai open https://claude.ai/customize/connectors, select + Add, then Add custom connector. Enter this URL and select Continue:\n\n");
             out.push_str(&format!("  {}\n\n", md.resource));
+            if md.oauth() {
+                out.push_str("Keep OAuth as the sign-in method. Under OAuth client keep the option Claude selected (Claude's OAuth client (CIMD) or Automatic registration (DCR)); choose Your own OAuth client only if the server's documentation requires a client you registered, then enter its client ID. Select Add.\n\n");
+            } else {
+                out.push_str("This server has no OAuth facade: choose API key as the sign-in method and enter a key, or No sign-in if the server takes none. Select Add.\n\n");
+            }
+            out.push_str("On Team or Enterprise plans an Owner adds the connector under Organization settings > Connectors; members then connect with their own account.\n\n");
             out.push_str(&oauth_lines(md));
             let cb = defaults_for("claude.ai");
             if !cb.is_empty() {
@@ -184,8 +190,9 @@ pub fn render(client: &str, md: &Metadata) -> Result<String, String> {
         }
         "chatgpt" => {
             out.push_str(&reach_note(md, "ChatGPT"));
-            out.push_str("In ChatGPT add a custom MCP connector with this server URL and OAuth authentication:\n\n");
+            out.push_str("In ChatGPT (Business, Enterprise or Edu plans) open Plugins, select the plus button, then Add custom MCP server. Enter a name, then this server URL under Connection:\n\n");
             out.push_str(&format!("  {}\n\n", md.resource));
+            out.push_str("Configure authentication for the server as described below, select the risk warning checkbox, then select Create as a plugin. Developer mode is not required.\n\n");
             out.push_str(&oauth_lines(md));
             let cb = defaults_for("chatgpt.com");
             if !cb.is_empty() {
