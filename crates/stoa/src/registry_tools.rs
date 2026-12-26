@@ -234,3 +234,89 @@ impl StoaServer {
         ok(registry::delete(&self.state.db, p.kind, &p.id).map_err(err)?)
     }
 }
+
+#[cfg(feature = "openbot")]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetOpenBotHostParams {
+    /// Host id: 1-64 characters of letters, digits, '.', '_' or '-'.
+    pub host_id: String,
+    /// Host fingerprint: 64 lowercase hex characters. Omit or null to unpin
+    /// the host and remove its grants.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+#[cfg(feature = "openbot")]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetOpenBotGrantParams {
+    /// A pinned host id.
+    pub host_id: String,
+    /// Client id the grant applies to, or "*" for every caller.
+    pub client_id: String,
+    /// Operations document: {"inspect": bool, "agents": {"<agent id>": [grants]},
+    /// "channels": {"<channel id>": [grants]}, "workflows": {...},
+    /// "broadcast_members": {"<channel id>": [member ids]},
+    /// "create_agent_names": [...], "create_channel_members": [...]}.
+    /// Omit or null to revoke this client's grant on the host.
+    #[serde(default)]
+    pub operations: Option<serde_json::Value>,
+}
+
+#[cfg(feature = "openbot")]
+#[tool_router(router = openbot_admin_tool_router, vis = "pub(crate)")]
+impl StoaServer {
+    #[tool(
+        name = "admin.set_openbot_host",
+        description = "Pin an OpenBot host to a fingerprint, or unpin it by omitting fingerprint (its grants are removed too). Stored in the database and read on every call, so it takes effect on the next tools/list with no restart. Every change is audited with the actor and time. Persistent peer watch jobs start from the pinned hosts at server start: a host pinned later gets no watch job (its calls use the one-shot peer) and a host re-pinned to a new fingerprint is refused through its running watch job until the server restarts; unpinning refuses calls immediately. Requires stoa.admin."
+    )]
+    async fn admin_set_openbot_host(
+        &self,
+        Parameters(p): Parameters<SetOpenBotHostParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_STOA_ADMIN)?;
+        ok(crate::openbot::set_host(
+            &self.state.db,
+            &auth.subject,
+            &p.host_id,
+            p.fingerprint.as_deref(),
+        )
+        .map_err(err)?)
+    }
+
+    #[tool(
+        name = "admin.set_openbot_grant",
+        description = "Grant one client (or \"*\" for every caller) operations on a pinned OpenBot host, or revoke it by omitting operations. Takes effect on the next tools/list and call with no restart. Every change is audited with the actor and time. Requires stoa.admin."
+    )]
+    async fn admin_set_openbot_grant(
+        &self,
+        Parameters(p): Parameters<SetOpenBotGrantParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_STOA_ADMIN)?;
+        ok(crate::openbot::set_grant(
+            &self.state.db,
+            &auth.subject,
+            &p.host_id,
+            &p.client_id,
+            p.operations.as_ref().filter(|v| !v.is_null()),
+        )
+        .map_err(err)?)
+    }
+
+    #[tool(
+        name = "admin.list_openbot_policy",
+        description = "List the pinned OpenBot hosts, the per-client grants and the most recent 100 audit records (who granted or revoked what, and when). Requires stoa.admin."
+    )]
+    async fn admin_list_openbot_policy(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        require(&auth_of(&ctx), SCOPE_STOA_ADMIN)?;
+        ok(crate::openbot::list_policy(&self.state.db).map_err(err)?)
+    }
+}

@@ -51,6 +51,8 @@ async fn spawn_local(configure: impl FnOnce(&mut Config, &Path)) -> LocalHarness
             client_id: "test-client".into(),
             client_name: Some("Synthetic Test Client".into()),
             redirect_uris: vec![REDIRECT_URI.into()],
+            token_endpoint_auth_method: "none".into(),
+            secret_sha256: None,
         })
         .unwrap();
     let router: Router = build_router(state.clone());

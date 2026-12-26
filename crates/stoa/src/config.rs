@@ -623,7 +623,7 @@ pub const ENV_VARS: &[EnvVar] = &[
         "STOA_OPENBOT_POLICY_PATH",
         "",
         Some("openbot"),
-        "Host policy file; without it no host is reachable.",
+        "Legacy host policy file, read once to seed the OpenBot policy database (hosts and grants); the database is authoritative after that. Without pinned hosts no host is reachable.",
     ),
     var(
         "STOA_OPENBOT_STATE_DIR",
