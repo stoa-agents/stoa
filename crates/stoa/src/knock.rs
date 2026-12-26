@@ -2557,8 +2557,20 @@ mod tests {
         let body = br#"{"x":1}"#;
         let keys = svc.webhook_signing_secrets(&first.subscriber).unwrap();
         let header = sign(&keys[0], "evt_1", 1_700_000_000, body);
-        assert!(stoa_wire::verify(&shown_v1, "evt_1", 1_700_000_000, body, &header));
-        assert!(!stoa_wire::verify(&shown_v1, "evt_1", 1_700_000_000, b"{}", &header));
+        assert!(stoa_wire::verify(
+            &shown_v1,
+            "evt_1",
+            1_700_000_000,
+            body,
+            &header
+        ));
+        assert!(!stoa_wire::verify(
+            &shown_v1,
+            "evt_1",
+            1_700_000_000,
+            b"{}",
+            &header
+        ));
 
         let rotated = reg_webhook(&svc, "a", None, true);
         let shown_v2 = decode_whsec_secret(&rotated.generated_secret.unwrap()).unwrap();
@@ -2569,8 +2581,20 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         // The new secret verifies, and so does the old one in the window.
-        assert!(stoa_wire::verify(&shown_v2, "evt_2", 1_700_000_000, body, &header));
-        assert!(stoa_wire::verify(&shown_v1, "evt_2", 1_700_000_000, body, &header));
+        assert!(stoa_wire::verify(
+            &shown_v2,
+            "evt_2",
+            1_700_000_000,
+            body,
+            &header
+        ));
+        assert!(stoa_wire::verify(
+            &shown_v1,
+            "evt_2",
+            1_700_000_000,
+            body,
+            &header
+        ));
     }
 
     #[test]
