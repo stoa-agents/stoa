@@ -269,7 +269,7 @@ pub struct SetOpenBotGrantParams {
 impl StoaServer {
     #[tool(
         name = "admin.set_openbot_host",
-        description = "Pin an OpenBot host to a fingerprint, or unpin it by omitting fingerprint (its grants are removed too). Stored in the database and read on every call, so it takes effect on the next tools/list with no restart. Every change is audited with the actor and time. Requires stoa.admin."
+        description = "Pin an OpenBot host to a fingerprint, or unpin it by omitting fingerprint (its grants are removed too). Stored in the database and read on every call, so it takes effect on the next tools/list with no restart. Every change is audited with the actor and time. Persistent peer watch jobs start from the pinned hosts at server start: a host pinned later gets no watch job (its calls use the one-shot peer) and a host re-pinned to a new fingerprint is refused through its running watch job until the server restarts; unpinning refuses calls immediately. Requires stoa.admin."
     )]
     async fn admin_set_openbot_host(
         &self,

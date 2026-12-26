@@ -7384,6 +7384,81 @@ for await(const line of lines) {
         assert_eq!(scripted2.calls.lock().unwrap().len(), 1);
         std::fs::remove_dir_all(&dir2).ok();
     }
+
+    /// A watch job is started from the pins at server start and keeps its
+    /// own fingerprint, but it carries no authority: every call is gated by
+    /// the database policy first. Revoking a grant, or unpinning the host,
+    /// refuses the very next call while the job is still running.
+    #[tokio::test]
+    async fn revoking_or_unpinning_refuses_the_next_call_while_the_watch_runs() {
+        let dir = std::env::temp_dir().join(format!("openbot-watch-revoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fallback = std::sync::Arc::new(FallbackTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut module = watch_test_module_with(
+            &dir,
+            Policy::default(),
+            fallback.clone() as std::sync::Arc<dyn HostTransport>,
+        );
+        let db = std::sync::Arc::new(crate::db::Db::open_memory().unwrap());
+        ensure_policy_schema(&db).unwrap();
+        set_host(&db, "admin", "one", Some(&"d".repeat(64))).unwrap();
+        module.policy = None;
+        module.policy_db = Some(db.clone());
+        let (connector, peers, _lines) = duplex_connector();
+        module.start_watch_with(
+            connector,
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            fast_watch_config(),
+        );
+        assert!(module.watch.is_running());
+        wait_until(|| !peers.lock().unwrap().is_empty(), "watch connection").await;
+
+        let args = json!({"agentId": null, "kind": null, "offset": 0, "limit": 30});
+        let call = |module: &OpenBotModule, client: &'static str| {
+            module.run_operation(Some(client), "list_attention", "one", args.clone())
+        };
+        // Pinned but never granted: default deny, nothing sent.
+        let err = call(&module, "client-a").await.unwrap_err();
+        assert!(matches!(err, OpenBotError::Refused(_)), "{err}");
+        assert!(fallback.calls.lock().unwrap().is_empty());
+
+        set_grant(&db, "admin", "one", "client-a", Some(&json!({"inspect": true}))).unwrap();
+        call(&module, "client-a").await.unwrap();
+        assert_eq!(fallback.calls.lock().unwrap().len(), 1);
+        // Another client is not affected by client-a's grant.
+        assert!(call(&module, "client-b").await.is_err());
+
+        set_grant(&db, "admin", "one", "client-a", None).unwrap();
+        assert!(call(&module, "client-a").await.is_err());
+        assert_eq!(fallback.calls.lock().unwrap().len(), 1);
+
+        // Unpinned: even a '*' grant written earlier is gone with the host.
+        set_grant(&db, "admin", "one", "*", Some(&json!({"inspect": true}))).unwrap();
+        call(&module, "client-b").await.unwrap();
+        set_host(&db, "admin", "one", None).unwrap();
+        let err = call(&module, "client-b").await.unwrap_err();
+        assert!(err.to_string().contains("not pinned"), "{err}");
+        assert_eq!(fallback.calls.lock().unwrap().len(), 2);
+
+        // A host pinned after start gets no watch job until restart, but its
+        // calls still work through the one-shot peer under the same gate.
+        set_host(&db, "admin", "two", Some(&"f".repeat(64))).unwrap();
+        assert!(
+            !module
+                .watch
+                .inner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .hosts
+                .contains_key("two")
+        );
+        module.stop_watch().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
@@ -7527,5 +7602,74 @@ mod policy_db_tests {
         assert!(!after.hosts["one"].operations.inspect);
         assert!(!after.hosts.contains_key("two"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_grant_means_no_operations_tools() {
+        let db = fresh_db();
+        // Empty database: nothing is pinned, nothing is visible.
+        let empty = load_db_policy(&db, Some("client-a")).unwrap();
+        assert!(!any_host_visible(Some(&empty), "list_attention"));
+        // A pinned host without grants shows no operations tool either.
+        set_host(&db, "admin", "one", Some(&fp())).unwrap();
+        let pinned = load_db_policy(&db, Some("client-a")).unwrap();
+        for tool in OPERATIONS_TOOLS {
+            let op = tool.strip_prefix("openbot.").unwrap_or(tool);
+            assert!(!any_host_visible(Some(&pinned), op), "{op}");
+        }
+        // Another client's own grant does not leak to this client.
+        set_grant(&db, "admin", "one", "client-b", Some(&json!({"inspect": true}))).unwrap();
+        let a = load_db_policy(&db, Some("client-a")).unwrap();
+        assert!(!any_host_visible(Some(&a), "list_attention"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_seeded_file_without_operations_grants_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("stoa-obseed-deny-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.json");
+        std::fs::write(&path, json!({"hosts": {"one": {"fingerprint": fp()}}}).to_string())
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let db = fresh_db();
+        seed_policy_from_file(&db, Some(&path)).unwrap();
+        let policy = load_db_policy(&db, Some("client-a")).unwrap();
+        assert!(policy.hosts.contains_key("one"));
+        assert!(!any_host_visible(Some(&policy), "list_attention"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_policy_database_fails_closed() {
+        // No policy tables: every read of the policy fails.
+        let db = std::sync::Arc::new(Db::open_memory().unwrap());
+        let module = OpenBotModule {
+            transport: None,
+            session_credential_ref: None,
+            secrets_dir: None,
+            policy: None,
+            peer_binary: None,
+            endpoints: None,
+            policy_db: Some(db),
+            store: None,
+            event_status: Default::default(),
+            watch: WatchSupervisor::default(),
+            change_sink: None,
+        };
+        assert!(module.current_policy(Some("client-a")).is_none());
+        assert!(module.pinned_host_ids().is_empty());
+        assert!(!any_host_visible(module.current_policy(None).as_ref(), "list_attention"));
+        let err = module
+            .run_operation(
+                Some("client-a"),
+                "list_attention",
+                "one",
+                json!({"agentId": null, "kind": null, "offset": 0, "limit": 30}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OpenBotError::NotConfigured(_)), "{err}");
     }
 }
