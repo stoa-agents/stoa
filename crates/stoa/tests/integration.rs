@@ -2178,3 +2178,56 @@ async fn pkce_s256_is_required() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
 }
+
+#[tokio::test]
+async fn opencode_upstream_does_not_follow_redirects() {
+    // The target would answer /api/info; the server answers 307 to it. A
+    // followed redirect would reach the target with the password attached.
+    let hits = Arc::new(Mutex::new(0usize));
+    let target_hits = hits.clone();
+    let target = Router::new().fallback(move || {
+        let hits = target_hits.clone();
+        async move {
+            *hits.lock().unwrap() += 1;
+            Json(json!({"version": "2.5.1", "hostname": "target"}))
+        }
+    });
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+    let location = format!("http://{target_addr}/api/info");
+    let redirector = Router::new().fallback(move || {
+        let location = location.clone();
+        async move {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [("location", location)],
+                "moved",
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, redirector).await.unwrap() });
+
+    let h = spawn_mcp(|_, _| {}).await;
+    std::fs::write(h.dir.join("secrets/oc-redirect"), "pass-r").unwrap();
+    let (_, v) = h
+        .tool(
+            ADMIN,
+            "add_server",
+            json!({"name": "oc-redirect", "url": redirect_base, "credential_ref": "oc-redirect", "validate": false}),
+        )
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+    let (_, v) = h
+        .tool(AGENT, "test_server", json!({"name": "oc-redirect"}))
+        .await;
+    assert_eq!(Harness::structured(&v)["ok"], false, "{v}");
+    assert_eq!(
+        *hits.lock().unwrap(),
+        0,
+        "a redirect was followed to the target"
+    );
+}

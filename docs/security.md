@@ -67,8 +67,11 @@ check (`cargo test -p stoa --test docs`).
   `test:lib::knock::tests::metadata_and_link_local_are_never_allowed`
   `test:lib::knock::tests::every_resolved_address_must_pass_and_is_the_one_pinned`
   `test:registry::callback_ranges_seed_once_and_refuse_the_floor`
-- Webhook delivery does not follow redirects.
+- Webhook delivery, OpenCode and InstaBox upstream calls do not follow
+  redirects.
   `test:knock::webhook_delivery_does_not_follow_redirects`
+  `test:integration::opencode_upstream_does_not_follow_redirects`
+  `test:instabox::instabox_api_does_not_follow_redirects`
 - The admin UI is reachable only with a session that holds `stoa.admin`, and
   the session ends when the key that opened it is disabled.
   `test:admin_ui::admin_pages_refuse_without_a_session`
