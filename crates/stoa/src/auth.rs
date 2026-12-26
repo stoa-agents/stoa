@@ -14,8 +14,14 @@ use crate::util::{ct_eq, now_secs, sha256_hex};
 pub const SCOPE_USE: &str = "opencode.use";
 pub const SCOPE_ADMIN: &str = "opencode.admin";
 pub const ADMIN_TOOLS: &[&str] = &["add_server", "update_server", "remove_server"];
-/// House-rules tools that change one section; hidden without `stoa.admin`.
-pub const GUIDANCE_ADMIN_TOOLS: &[&str] = &["general.guidance_section_update"];
+/// House-rules scope: edit the shared guidance text (`general.guidance_update`
+/// and `general.guidance_section_update`). Reading guidance and its history
+/// needs no scope. Off by default; the operator grants it per participant.
+pub const SCOPE_GENERAL_EDIT: &str = "general.edit";
+/// House-rules tools that change guidance; hidden and refused without
+/// `general.edit`.
+pub const GUIDANCE_EDIT_TOOLS: &[&str] =
+    &["general.guidance_update", "general.guidance_section_update"];
 pub const SCOPE_KNOCK_SEND: &str = "knock.send";
 pub const SCOPE_KNOCK_ADMIN: &str = "knock.admin";
 pub const SCOPE_OPENBOT: &str = "openbot";
@@ -65,6 +71,7 @@ pub const SURFACE_SCOPES: &[&str] = &[
     SCOPE_MUSE_CHAT,
     SCOPE_APPROVALS_ANSWER,
     SCOPE_STOA_ADMIN,
+    SCOPE_GENERAL_EDIT,
 ];
 
 /// The scope a tool call needs, with the scope string offered in the step-up
@@ -73,10 +80,10 @@ pub const SURFACE_SCOPES: &[&str] = &[
 pub fn tool_scope(tool: &str) -> Option<(&'static str, &'static str)> {
     if ADMIN_TOOLS.contains(&tool) {
         Some((SCOPE_ADMIN, "opencode.admin opencode.use"))
-    } else if GUIDANCE_ADMIN_TOOLS.contains(&tool) {
-        Some((SCOPE_STOA_ADMIN, "stoa.admin"))
+    } else if GUIDANCE_EDIT_TOOLS.contains(&tool) {
+        Some((SCOPE_GENERAL_EDIT, "general.edit"))
     } else if tool.starts_with("general.") {
-        // House-rules surface: every authenticated participant, whatever
+        // House-rules reads: every authenticated participant, whatever
         // module scopes they hold.
         None
     } else if tool.starts_with("admin.") {
@@ -174,6 +181,10 @@ pub const SCOPE_DOCS: &[(&str, &str)] = &[
         SCOPE_STOA_ADMIN,
         "Manage keys, machine clients, redirects, callback ranges, settings and modules (admin.*, admin UI). Implies no other scope.",
     ),
+    (
+        SCOPE_GENERAL_EDIT,
+        "Edit the shared house rules (general.guidance_update, general.guidance_section_update). Off by default; granted per participant by the operator. Implies no other scope.",
+    ),
 ];
 
 impl AuthContext {
@@ -258,6 +269,8 @@ pub struct Claims {
     #[serde(default)]
     pub stoa_admin: Option<bool>,
     #[serde(default)]
+    pub general_edit: Option<bool>,
+    #[serde(default)]
     pub approvals_answer: Option<bool>,
     /// Local-account token binding: account name + token version at issue.
     #[serde(default)]
@@ -313,6 +326,7 @@ impl Claims {
             (SCOPE_FEEDBACK_USE, self.feedback_use),
             (SCOPE_MUSE_CHAT, self.muse_chat),
             (SCOPE_STOA_ADMIN, self.stoa_admin),
+            (SCOPE_GENERAL_EDIT, self.general_edit),
             (SCOPE_APPROVALS_ANSWER, self.approvals_answer),
         ];
         if entitlements.iter().any(|(_, v)| v.is_some()) {
@@ -906,6 +920,46 @@ mod tests {
             "{:?}",
             c.scopes()
         );
+    }
+
+    #[test]
+    fn general_edit_entitlement_authoritative_and_implies_nothing() {
+        // Echoed general.edit survives only with its own entitlement claim.
+        let c = claims(json!({
+            "iss": "i", "sub": "s", "scope": "opencode.use general.edit",
+            "opencode_use": true, "general_edit": false,
+        }));
+        assert!(!c.scopes().iter().any(|s| s == SCOPE_GENERAL_EDIT));
+        let c = claims(json!({
+            "iss": "i", "sub": "s", "scope": "opencode.use general.edit",
+            "opencode_use": true, "general_edit": true,
+        }));
+        assert!(c.scopes().iter().any(|s| s == SCOPE_GENERAL_EDIT));
+
+        // Not implied by any admin scope, and it implies no other scope.
+        let ctx = AuthContext {
+            subject: "op".into(),
+            client_id: None,
+            scopes: vec![SCOPE_STOA_ADMIN.into(), SCOPE_ADMIN.into()],
+            issuer: "i".into(),
+        };
+        assert!(!ctx.has(SCOPE_GENERAL_EDIT));
+        let ctx = AuthContext {
+            subject: "agent".into(),
+            client_id: None,
+            scopes: vec![SCOPE_GENERAL_EDIT.into()],
+            issuer: "i".into(),
+        };
+        assert!(ctx.has(SCOPE_GENERAL_EDIT));
+        assert!(!ctx.has(SCOPE_USE));
+        assert!(!ctx.has(SCOPE_STOA_ADMIN));
+
+        // Both guidance edit tools need it; the reads need no scope.
+        for tool in GUIDANCE_EDIT_TOOLS {
+            assert_eq!(tool_scope(tool).map(|(s, _)| s), Some(SCOPE_GENERAL_EDIT));
+        }
+        assert_eq!(tool_scope("general.guidance"), None);
+        assert_eq!(tool_scope("general.guidance_history"), None);
     }
 
     #[test]

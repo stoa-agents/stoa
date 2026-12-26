@@ -1115,6 +1115,7 @@ mod tests {
         assert!(validate_scopes(&["approvals.answer".into()]).is_err());
         assert!(validate_scopes(&["nope".into()]).is_err());
         assert!(validate_scopes(&["stoa.admin".into()]).is_ok());
+        assert!(validate_scopes(&["general.edit".into()]).is_ok());
     }
 
     #[test]
