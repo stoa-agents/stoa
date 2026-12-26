@@ -2541,6 +2541,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "rand 0.9.5",
+ "regex-automata",
  "reqwest",
  "rmcp",
  "rsa 0.9.10",
