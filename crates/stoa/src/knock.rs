@@ -50,6 +50,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::db::Db;
+use crate::hardening::{self, MasterKey};
 use crate::opencode::validate_credential_ref;
 pub use stoa_wire::{Envelope, MAX_MESSAGE_BYTES, sign, validate_label};
 
@@ -392,6 +393,9 @@ pub struct KnockSettings {
     pub max_hops: u32,
     pub retry_base: Duration,
     pub max_attempts: u32,
+    /// Hardening profile: when set, new webhook signing secrets are derived
+    /// from this key (see `hardening`) instead of minted at random.
+    pub master_key: Option<MasterKey>,
 }
 
 impl Default for KnockSettings {
@@ -401,6 +405,7 @@ impl Default for KnockSettings {
             max_hops: 8,
             retry_base: Duration::from_millis(1000),
             max_attempts: 5,
+            master_key: None,
         }
     }
 }
@@ -658,6 +663,43 @@ impl KnockService {
         }))
     }
 
+    /// A new webhook signing secret: `(stored form, shown once)`. With the
+    /// hardening profile the stored form is a version marker and the shown
+    /// value is derived from the master key; otherwise both are the random
+    /// secret.
+    fn mint_webhook_secret(&self, label: &str, old: Option<&str>) -> (String, String) {
+        match &self.settings.master_key {
+            None => {
+                let secret = new_whsec();
+                (secret.clone(), secret)
+            }
+            Some(key) => {
+                let version = old.and_then(hardening::parse_derived_marker).unwrap_or(0) + 1;
+                (
+                    hardening::derived_marker(version),
+                    hardening::derive_webhook_secret(key, label, version),
+                )
+            }
+        }
+    }
+
+    /// The signing secret a stored value stands for: a derived marker is
+    /// recomputed from the master key, anything else is the secret itself.
+    fn resolve_stored_secret(&self, label: &str, stored: &str) -> KResult<String> {
+        match hardening::parse_derived_marker(stored) {
+            None => Ok(stored.to_string()),
+            Some(version) => {
+                let key = self.settings.master_key.as_ref().ok_or_else(|| {
+                    KnockError::Delivery(
+                        "webhook secret is derived, but the hardening master key is not configured"
+                            .into(),
+                    )
+                })?;
+                Ok(hardening::derive_webhook_secret(key, label, version))
+            }
+        }
+    }
+
     /// Current and still-valid previous webhook secrets for a label.
     fn stored_webhook_secrets(
         &self,
@@ -772,17 +814,21 @@ impl KnockService {
             (None, None, None);
         if backend == BACKEND_WEBHOOK {
             let (old, old_prev, old_exp) = self.stored_webhook_secrets(label)?;
-            let new = match (secret, rotate_secret) {
-                (Some(s), _) => Some(s.to_string()),
-                (None, true) => Some(new_whsec()),
-                (None, false) if old.is_none() => Some(new_whsec()),
+            let new: Option<(String, Option<String>)> = match (secret, rotate_secret) {
+                (Some(s), _) => Some((s.to_string(), None)),
+                (None, true) => {
+                    let (stored, shown) = self.mint_webhook_secret(label, old.as_deref());
+                    Some((stored, Some(shown)))
+                }
+                (None, false) if old.is_none() => {
+                    let (stored, shown) = self.mint_webhook_secret(label, None);
+                    Some((stored, Some(shown)))
+                }
                 (None, false) => None,
             };
             match new {
-                Some(new) if old.as_deref() != Some(new.as_str()) => {
-                    if secret.is_none() {
-                        generated_secret = Some(new.clone());
-                    }
+                Some((new, shown)) if old.as_deref() != Some(new.as_str()) => {
+                    generated_secret = shown;
                     if old.is_some() {
                         prev = old;
                         prev_exp = Some(now + SECRET_ROTATION_WINDOW_SECS);
@@ -1338,11 +1384,15 @@ impl KnockService {
                 "webhook subscriber has no signing secret".into(),
             ));
         };
-        let mut out = vec![decode_secret(&cur)];
+        let mut out = vec![decode_secret(
+            &self.resolve_stored_secret(&subscriber.label, &cur)?,
+        )];
         if let (Some(prev), Some(exp)) = (prev, prev_exp)
             && exp > now_secs()
         {
-            out.push(decode_secret(&prev));
+            out.push(decode_secret(
+                &self.resolve_stored_secret(&subscriber.label, &prev)?,
+            ));
         }
         Ok(out)
     }
@@ -2452,6 +2502,127 @@ mod tests {
             rotate,
         )
         .unwrap()
+    }
+
+    fn derived_service(db: Arc<Db>, key: &MasterKey) -> Arc<KnockService> {
+        let dir = std::env::temp_dir().join(format!("knock-derived-{}", std::process::id()));
+        KnockService::new(
+            db,
+            dir,
+            KnockSettings {
+                master_key: Some(key.clone()),
+                ..KnockSettings::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn derived_webhook_secrets_follow_the_version() {
+        let key = MasterKey::from_bytes(vec![7; 32]).unwrap();
+        let db = Arc::new(Db::open_memory().unwrap());
+        let svc = derived_service(db.clone(), &key);
+        let a = reg_webhook(&svc, "a", None, false);
+        let v1 = a.generated_secret.clone().unwrap();
+        assert_eq!(v1, hardening::derive_webhook_secret(&key, "a", 1));
+        assert_eq!(
+            svc.webhook_signing_secrets(&a.subscriber).unwrap(),
+            vec![decode_whsec_secret(&v1).unwrap()]
+        );
+        let b = reg_webhook(&svc, "b", None, false);
+        assert_ne!(b.generated_secret.unwrap(), v1, "secrets differ per label");
+        // Rotating the version changes the secret; the previous one still
+        // signs inside the rotation window.
+        let rotated = reg_webhook(&svc, "a", None, true);
+        let v2 = rotated.generated_secret.clone().unwrap();
+        assert_eq!(v2, hardening::derive_webhook_secret(&key, "a", 2));
+        assert_ne!(v2, v1);
+        assert_eq!(
+            svc.webhook_signing_secrets(&rotated.subscriber).unwrap(),
+            vec![
+                decode_whsec_secret(&v2).unwrap(),
+                decode_whsec_secret(&v1).unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn derived_secret_shown_at_subscribe_verifies_the_signed_delivery() {
+        // A receiver holding only the secret shown at subscribe time verifies
+        // what the server signs, before and after a rotation.
+        let key = MasterKey::from_bytes(vec![7; 32]).unwrap();
+        let svc = derived_service(Arc::new(Db::open_memory().unwrap()), &key);
+        let first = reg_webhook(&svc, "a", None, false);
+        let shown_v1 = decode_whsec_secret(&first.generated_secret.unwrap()).unwrap();
+        let body = br#"{"x":1}"#;
+        let keys = svc.webhook_signing_secrets(&first.subscriber).unwrap();
+        let header = sign(&keys[0], "evt_1", 1_700_000_000, body);
+        assert!(stoa_wire::verify(
+            &shown_v1,
+            "evt_1",
+            1_700_000_000,
+            body,
+            &header
+        ));
+        assert!(!stoa_wire::verify(
+            &shown_v1,
+            "evt_1",
+            1_700_000_000,
+            b"{}",
+            &header
+        ));
+
+        let rotated = reg_webhook(&svc, "a", None, true);
+        let shown_v2 = decode_whsec_secret(&rotated.generated_secret.unwrap()).unwrap();
+        let keys = svc.webhook_signing_secrets(&rotated.subscriber).unwrap();
+        let header = keys
+            .iter()
+            .map(|k| sign(k, "evt_2", 1_700_000_000, body))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // The new secret verifies, and so does the old one in the window.
+        assert!(stoa_wire::verify(
+            &shown_v2,
+            "evt_2",
+            1_700_000_000,
+            body,
+            &header
+        ));
+        assert!(stoa_wire::verify(
+            &shown_v1,
+            "evt_2",
+            1_700_000_000,
+            body,
+            &header
+        ));
+    }
+
+    #[test]
+    fn derived_rows_hold_a_version_not_a_secret() {
+        let key = MasterKey::from_bytes(vec![7; 32]).unwrap();
+        let db = Arc::new(Db::open_memory().unwrap());
+        let svc = derived_service(db.clone(), &key);
+        reg_webhook(&svc, "a", None, false);
+        let stored: String = db
+            .conn()
+            .query_row(
+                "SELECT signing_secret FROM knock_subscribers WHERE label='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "derived:1");
+    }
+
+    #[test]
+    fn derived_secrets_fail_closed_without_the_master_key() {
+        let key = MasterKey::from_bytes(vec![7; 32]).unwrap();
+        let db = Arc::new(Db::open_memory().unwrap());
+        let svc = derived_service(db.clone(), &key);
+        let a = reg_webhook(&svc, "a", None, false);
+        let plain =
+            KnockService::new(db.clone(), std::env::temp_dir(), KnockSettings::default()).unwrap();
+        assert!(plain.webhook_signing_secrets(&a.subscriber).is_err());
     }
 
     #[test]

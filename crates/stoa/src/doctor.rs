@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::auth::{SCOPE_STOA_ADMIN, SURFACE_SCOPES, tool_scope};
 use crate::config::Config;
 use crate::db::Db;
+use crate::hardening;
 use crate::registry::{self, RegistryKind};
 use crate::{oauth, reference};
 
@@ -99,9 +100,23 @@ pub const PROBES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Hardening probe ids (`stoa doctor --hardening`). A probe appears only when
+/// it has a finding, so a clean installation prints nothing extra.
+pub const HARDENING_PROBES: &[(&str, &str)] = &[
+    (
+        "hardening_permissions",
+        "Restrict each listed path to the server user: chmod 600 for files, 700 for directories.",
+    ),
+    (
+        "hardening_backup",
+        "Restore the database (with its -wal file, or from sqlite3 .backup), the knock-secrets directory and the master key file together: derived webhook secrets need that same master key.",
+    ),
+];
+
 fn remedy(id: &str) -> &'static str {
     PROBES
         .iter()
+        .chain(HARDENING_PROBES)
         .find(|(i, _)| *i == id)
         .map(|(_, r)| *r)
         .unwrap_or("")
@@ -278,6 +293,137 @@ fn openbot_policy_probe(db: &Db) -> ProbeResult {
         detail.push_str("; seeded once from the policy file");
     }
     result("openbot_policy", Status::Ok, detail)
+}
+
+/// Permission findings: paths readable or writable by other users. Unix only;
+/// elsewhere the modes are not checked and nothing is reported.
+#[cfg(unix)]
+fn permission_findings(config: &Config) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut findings = Vec::new();
+    let mut check = |path: &std::path::Path, want: u32| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                findings.push(format!(
+                    "{} is mode {mode:o}, expected {want:o}",
+                    path.display()
+                ));
+            }
+        }
+    };
+    check(&config.data_dir, 0o700);
+    let db = config.db_path();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = db.clone().into_os_string();
+        path.push(suffix);
+        check(std::path::Path::new(&path), 0o600);
+    }
+    let signing_key = config
+        .signing_key_file
+        .clone()
+        .unwrap_or_else(|| config.data_dir.join("oauth-signing"));
+    check(&signing_key, 0o600);
+    if let Some(key) = &config.hardening_master_key_file {
+        check(key, 0o600);
+    }
+    let mut dirs = vec![config.data_dir.join("knock-secrets")];
+    dirs.extend(config.secrets_dir.clone());
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        check(&dir, 0o700);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    check(&entry.path(), 0o600);
+                }
+            }
+        }
+    }
+    findings
+}
+
+#[cfg(not(unix))]
+fn permission_findings(_config: &Config) -> Vec<String> {
+    Vec::new()
+}
+
+/// Backup findings: the restore set is incomplete for what the database
+/// refers to. Read-only; a database that does not exist has nothing to check.
+fn backup_findings(config: &Config) -> Vec<String> {
+    let mut findings = Vec::new();
+    let db_path = config.db_path();
+    if !db_path.is_file() {
+        return findings;
+    }
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return findings;
+    };
+    let derived: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM knock_subscribers \
+             WHERE signing_secret LIKE 'derived:%' OR prev_signing_secret LIKE 'derived:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if derived > 0 {
+        let key_available = matches!(
+            hardening::load_master_key(config.hardening_master_key_file.as_deref()),
+            Ok(Some(_))
+        );
+        if !key_available {
+            findings.push(format!(
+                "{derived} webhook subscriber(s) hold secrets derived from the master key, which is not available: restore the file named by STOA_HARDENING_MASTER_KEY_FILE"
+            ));
+        }
+    }
+    let secrets_dir = config.data_dir.join("knock-secrets");
+    let refs: Vec<String> = conn
+        .prepare("SELECT credential_ref FROM knock_events_subscriptions")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        })
+        .unwrap_or_default();
+    let missing = refs
+        .iter()
+        .filter(|name| !secrets_dir.join(name).is_file())
+        .count();
+    if missing > 0 {
+        findings.push(format!(
+            "{missing} MCP Events signing secret file(s) named by the database are missing from {}: a restore must include that directory",
+            secrets_dir.display()
+        ));
+    }
+    findings
+}
+
+/// Hardening findings for the configuration read through `lookup`: only the
+/// probes that have a finding. An empty result means all is well.
+pub fn hardening(lookup: impl Fn(&str) -> Option<String>) -> Vec<ProbeResult> {
+    // An invalid configuration is the config probe's finding, not this one's.
+    let Ok(config) = Config::from_lookup(&lookup) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let permissions = permission_findings(&config);
+    if !permissions.is_empty() {
+        out.push(result(
+            "hardening_permissions",
+            Status::Warn,
+            permissions.join("; "),
+        ));
+    }
+    let backup = backup_findings(&config);
+    if !backup.is_empty() {
+        out.push(result("hardening_backup", Status::Warn, backup.join("; ")));
+    }
+    out
 }
 
 /// Run every probe against the configuration read through `lookup`.

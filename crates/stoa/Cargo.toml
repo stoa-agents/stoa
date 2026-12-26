@@ -41,6 +41,7 @@ anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
 axum = "0.8"
 base64 = "0.22"
+hmac = "0.12"
 http = "1"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 rand = "0.9"

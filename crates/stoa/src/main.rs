@@ -22,7 +22,12 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("doctor") => {
-            let report = stoa::doctor::run(|k| std::env::var(k).ok()).await;
+            let mut report = stoa::doctor::run(|k| std::env::var(k).ok()).await;
+            if args.iter().any(|a| a == "--hardening") {
+                report
+                    .probes
+                    .extend(stoa::doctor::hardening(|k| std::env::var(k).ok()));
+            }
             if args.iter().any(|a| a == "--json") {
                 println!("{}", report.to_json());
             } else {

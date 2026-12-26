@@ -71,6 +71,8 @@ pub struct Config {
     // test endpoints (real endpoints must be HTTPS).
     pub seed_krino_instances_file: Option<PathBuf>,
     pub krino_allow_loopback_http: bool,
+    /// Optional hardening profile: master key file (see `hardening`).
+    pub hardening_master_key_file: Option<PathBuf>,
     // feedback module (feature "feedback"): off unless both a target
     // repository and a token file are set. The token is read from the file
     // at startup and never stored in settings or logs (see feedback.rs).
@@ -301,6 +303,7 @@ impl Config {
                 .map(PathBuf::from),
             seed_krino_instances_file: e.get("STOA_SEED_KRINO_INSTANCES_FILE").map(PathBuf::from),
             krino_allow_loopback_http: e.bool("STOA_KRINO_ALLOW_LOOPBACK_HTTP", false),
+            hardening_master_key_file: e.get("STOA_HARDENING_MASTER_KEY_FILE").map(PathBuf::from),
             feedback_repo: e.get("STOA_FEEDBACK_REPO").map(|v| v.trim().to_string()),
             feedback_token_file: e.get("STOA_FEEDBACK_TOKEN_FILE").map(PathBuf::from),
             feedback_api_base_url: trim_slash(
@@ -312,6 +315,9 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5),
         };
+        if let Some(key) = &cfg.hardening_master_key_file {
+            crate::hardening::check_key_location(key, &cfg.data_dir, cfg.secrets_dir.as_deref())?;
+        }
         if cfg.auth_disabled {
             let host = cfg.bind.rsplit(':').nth(1).unwrap_or("");
             let loopback = matches!(host, "127.0.0.1" | "::1" | "localhost" | "[::1]");
@@ -394,6 +400,7 @@ impl Default for Config {
             seed_instabox_accounts_file: None,
             seed_krino_instances_file: None,
             krino_allow_loopback_http: false,
+            hardening_master_key_file: None,
             feedback_repo: None,
             feedback_token_file: None,
             feedback_api_base_url: "https://api.github.com".into(),
@@ -453,6 +460,12 @@ pub const ENV_VARS: &[EnvVar] = &[
         "",
         None,
         "Directory of credential files referenced by name; also where seed files are looked for.",
+    ),
+    var(
+        "STOA_HARDENING_MASTER_KEY_FILE",
+        "",
+        None,
+        "Optional hardening profile: a file holding a master key (at least 32 bytes), outside the data and secrets directories. When set, new webhook signing secrets are derived from it and the database keeps only a version per subscriber; rotating the version changes the secret. Unset, stored random secrets are used. Keep an offline copy of the file: derived secrets cannot be recovered without it. Check with stoa doctor --hardening.",
     ),
     var(
         "STOA_SIGNING_KEY_FILE",

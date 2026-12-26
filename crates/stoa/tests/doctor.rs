@@ -441,3 +441,115 @@ async fn doctor_reports_a_seed_input_that_differs_from_stored_state() {
     assert!(db.setting("openbot_api_url").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn hardening_reports_permission_findings_with_remedy() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("hardening-perms");
+    let data = dir.join("data");
+    let secrets = data.join("knock-secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = secrets.join("events-ref-open");
+    std::fs::write(&file, "whsec_x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let findings =
+        stoa::doctor::hardening(lookup(vars(&[("STOA_DATA_DIR", data.to_str().unwrap())])));
+    let probe = findings
+        .iter()
+        .find(|p| p.id == "hardening_permissions")
+        .expect("a permission finding");
+    assert_eq!(probe.status, Status::Warn);
+    assert!(probe.detail.contains("events-ref-open"), "{}", probe.detail);
+    assert!(probe.detail.contains("expected 600"), "{}", probe.detail);
+    assert!(!probe.remedy.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn hardening_is_silent_when_all_is_well() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("hardening-quiet");
+    let data = dir.join("data");
+    std::fs::create_dir_all(data.join("knock-secrets")).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        data.join("knock-secrets"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let key = dir.join("master.key");
+    std::fs::write(&key, "0123456789abcdef0123456789abcdef").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let findings = stoa::doctor::hardening(lookup(vars(&[
+        ("STOA_DATA_DIR", data.to_str().unwrap()),
+        ("STOA_HARDENING_MASTER_KEY_FILE", key.to_str().unwrap()),
+    ])));
+    assert!(findings.is_empty(), "{findings:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardening_backup_reports_derived_secrets_without_their_master_key() {
+    let dir = temp_dir("hardening-backup");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = dir.join("master.key");
+    std::fs::write(&key, "0123456789abcdef0123456789abcdef").unwrap();
+    // Opening the database creates its schema; the rows are then written
+    // directly, as a restored database would hold them.
+    drop(stoa::db::Db::open(&data.join("stoa.sqlite")).unwrap());
+    let conn = rusqlite::Connection::open(data.join("stoa.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO knock_subscribers(label,backend,owner_principal,created_at,signing_secret) \
+         VALUES('a','webhook','p',0,'derived:1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knock_events_subscriptions(id,label,owner_principal,callback_url,credential_ref,created_at) \
+         VALUES('s1','a','p','https://example.com/cb','events-ref-missing',0)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let data_str = data.to_str().unwrap();
+    let without_key = stoa::doctor::hardening(lookup(vars(&[("STOA_DATA_DIR", data_str)])));
+    let probe = without_key
+        .iter()
+        .find(|p| p.id == "hardening_backup")
+        .expect("a backup finding");
+    assert_eq!(probe.status, Status::Warn);
+    assert!(probe.detail.contains("master key"), "{}", probe.detail);
+    assert!(
+        probe.detail.contains("MCP Events signing secret file"),
+        "{}",
+        probe.detail
+    );
+
+    let with_key = stoa::doctor::hardening(lookup(vars(&[
+        ("STOA_DATA_DIR", data_str),
+        ("STOA_HARDENING_MASTER_KEY_FILE", key.to_str().unwrap()),
+    ])));
+    let backup: Vec<_> = with_key
+        .iter()
+        .filter(|p| p.id == "hardening_backup")
+        .collect();
+    assert_eq!(backup.len(), 1, "only the missing secret file is reported");
+    assert!(
+        !backup[0].detail.contains("derived from the master key"),
+        "{}",
+        backup[0].detail
+    );
+    assert!(
+        backup[0].detail.contains("MCP Events signing secret file"),
+        "{}",
+        backup[0].detail
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
