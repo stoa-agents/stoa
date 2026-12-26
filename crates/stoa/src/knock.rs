@@ -1159,11 +1159,10 @@ impl KnockService {
                 Ok(())
             }
             BACKEND_MUSE_GADGET_STUB => Err(KnockError::Delivery(
-                "muse-gadget-stub: backend not implemented — Gadget credential \
-                 model is verified (SDK token + BLE pairing, account-wide) \
-                 but the Noise XX + Link protocol client is not built and \
-                 pairing/custody is the owner's decision; knock recorded, not \
-                 delivered"
+                "muse-gadget-stub: delivery not implemented — phase 1 provides \
+                 credential files, token refresh and VM wake (muse_gadget); \
+                 the Noise XX / WSS / envelope transport that carries chat \
+                 sends is not built; knock recorded, not delivered"
                     .into(),
             )),
             other => Err(KnockError::Delivery(format!("unknown backend {other}"))),

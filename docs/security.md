@@ -25,6 +25,9 @@ check (`cargo test -p stoa --test docs`).
   `test:knock::webhook_secret_generated_per_subscriber_and_shown_once`
 - Webhook signing secrets are never logged at any level.
   `test:knock::webhook_signing_secrets_are_never_logged`
+- Muse gadget credential files are owner-only, and their values never appear in
+  `Debug` output or error text.
+  `test:muse_gadget::credentials_never_appear_in_debug_or_errors`
 - The caller's MCP access token is never forwarded to an upstream server; each
   upstream call carries only that server's own credential.
   `test:integration::mcp_access_tokens_are_not_forwarded_upstream`
