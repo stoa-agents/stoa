@@ -314,3 +314,45 @@ async fn failing_override_output_omits_credentials_and_query() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn the_openbot_policy_probe_reports_the_database_as_its_source() {
+    let dir = temp_dir("openbot-policy");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let vars_for = |data: &std::path::Path| vars(&[("STOA_DATA_DIR", data.to_str().unwrap())]);
+
+    // Before any start the policy tables do not exist yet: still a database
+    // source, and doctor creates nothing.
+    let report = run(lookup(vars_for(&data))).await;
+    let probe = report
+        .probes
+        .iter()
+        .find(|p| p.id == "openbot_policy")
+        .unwrap();
+    assert_eq!(probe.status, Status::Ok);
+    assert!(
+        probe.detail.contains("source: database"),
+        "{}",
+        probe.detail
+    );
+
+    // A pinned host in the database is reported, and nothing is seeded from a file.
+    let db = stoa::db::Db::open(&data.join("stoa.sqlite")).unwrap();
+    stoa::openbot::ensure_policy_schema(&db).unwrap();
+    stoa::openbot::set_host(&db, "ops", "one", Some(&"e".repeat(64))).unwrap();
+    drop(db);
+    let report = run(lookup(vars_for(&data))).await;
+    let probe = report
+        .probes
+        .iter()
+        .find(|p| p.id == "openbot_policy")
+        .unwrap();
+    assert!(
+        probe.detail.contains("1 pinned host(s)"),
+        "{}",
+        probe.detail
+    );
+    assert!(!probe.detail.contains("seeded"), "{}", probe.detail);
+    let _ = std::fs::remove_dir_all(&dir);
+}

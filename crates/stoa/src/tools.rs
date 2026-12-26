@@ -282,6 +282,8 @@ impl StoaServer {
         let mut tool_router = Self::tool_router();
         tool_router.merge(Self::general_tool_router());
         tool_router.merge(Self::admin_tool_router());
+        #[cfg(feature = "openbot")]
+        tool_router.merge(Self::openbot_admin_tool_router());
         #[cfg(feature = "knock")]
         tool_router.merge(Self::knock_tool_router());
         #[cfg(feature = "openbot")]
@@ -1027,8 +1029,12 @@ async fn openbot_operation(
     host_id: &str,
     args: Value,
 ) -> Result<CallToolResult, McpError> {
-    require(&auth_of(ctx), SCOPE_OPENBOT)?;
-    match module.run_operation(op, host_id, args).await {
+    let auth = auth_of(ctx);
+    require(&auth, SCOPE_OPENBOT)?;
+    match module
+        .run_operation(auth.client_id.as_deref(), op, host_id, args)
+        .await
+    {
         Ok(v) => ok(v),
         Err(e) => Err(openbot_err(e)),
     }
@@ -4788,7 +4794,7 @@ impl ServerHandler for StoaServer {
             // only when some host is pinned. There
             // is no per-target send allowlist, so a
             // pinned host is the whole gate, exactly as for reads.
-            let (any_send, any_channel_send) = match &self.state.openbot.policy {
+            let (any_send, any_channel_send) = match self.state.openbot.current_policy(None) {
                 Some(policy) => {
                     let any_host = !policy.hosts.is_empty();
                     (any_host, any_host)
@@ -4804,13 +4810,13 @@ impl ServerHandler for StoaServer {
             // Conditional registration:
             // an operations tool is listed only when some pinned
             // host's policy makes it visible; no policy -> none.
-            let policy = self.state.openbot.policy.as_ref();
+            let policy = self.state.openbot.current_policy(auth.client_id.as_deref());
             tools.retain(|t| {
                 if !crate::openbot::OPERATIONS_TOOLS.contains(&t.name.as_ref()) {
                     return true;
                 }
                 let op = t.name.strip_prefix("openbot.").unwrap_or_default();
-                crate::openbot::any_host_visible(policy, op)
+                crate::openbot::any_host_visible(policy.as_ref(), op)
             });
         }
         if !auth.has(SCOPE_MUSE_CHAT) {

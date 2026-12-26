@@ -60,6 +60,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::opencode::OcError;
+
 /// Live core tools, namespaced for the single
 /// surface. `openbot.list_agents` vs the existing bare `list_agents`
 /// (OpenCode) is exactly the collision namespacing exists for.
@@ -361,7 +363,7 @@ const WORKFLOW_GRANTS: &[&str] = &["control", "decisions"];
 
 /// Per-host operation grants (operations.Operations). No wildcard, global
 /// write grant or caller-supplied operation exists in the model.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationsPolicy {
     #[serde(default)]
@@ -378,6 +380,31 @@ pub struct OperationsPolicy {
     pub create_agent_names: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub create_channel_members: std::collections::BTreeSet<String>,
+}
+
+impl OperationsPolicy {
+    /// Union of two grant sets: a caller holds everything either grants.
+    pub fn merge(&mut self, other: &OperationsPolicy) {
+        self.inspect |= other.inspect;
+        merge_grant_map(&mut self.broadcast_members, &other.broadcast_members);
+        merge_grant_map(&mut self.agents, &other.agents);
+        merge_grant_map(&mut self.channels, &other.channels);
+        merge_grant_map(&mut self.workflows, &other.workflows);
+        self.create_agent_names
+            .extend(other.create_agent_names.iter().cloned());
+        self.create_channel_members
+            .extend(other.create_channel_members.iter().cloned());
+    }
+}
+
+type GrantMap = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+fn merge_grant_map(into: &mut GrantMap, from: &GrantMap) {
+    for (key, values) in from {
+        into.entry(key.clone())
+            .or_default()
+            .extend(values.iter().cloned());
+    }
 }
 
 /// One pinned host: fingerprint pin plus operation grants.
@@ -1403,20 +1430,288 @@ pub fn read_private_file(path: &std::path::Path) -> Result<String, OpenBotError>
         })
 }
 
-/// Load policy from a private JSON file; any failure leaves the module
-/// unconfigured for pinned calls (fail closed).
-pub fn load_policy(path: &std::path::Path) -> Option<Policy> {
-    match read_private_file(path).and_then(|text| Policy::from_json(&text)) {
-        Ok(policy) => Some(policy),
+/// Client id of a grant that applies to every caller.
+pub const GRANT_ALL_CLIENTS: &str = "*";
+
+const POLICY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS openbot_hosts(
+  host_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+  required INTEGER NOT NULL DEFAULT 1,
+  updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS openbot_grants(
+  host_id TEXT NOT NULL, client_id TEXT NOT NULL, operations TEXT NOT NULL,
+  updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(host_id, client_id));
+ CREATE TABLE IF NOT EXISTS openbot_grant_audit(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL,
+  action TEXT NOT NULL, host_id TEXT NOT NULL, client_id TEXT,
+  detail TEXT NOT NULL, at INTEGER NOT NULL);";
+
+/// Create the OpenBot policy tables. The module owns them, so they are
+/// created when the server starts rather than by a baseline migration.
+pub fn ensure_policy_schema(db: &crate::db::Db) -> anyhow::Result<()> {
+    db.conn().execute_batch(POLICY_SCHEMA)?;
+    Ok(())
+}
+
+fn validate_host_entry(
+    host_id: &str,
+    fingerprint: &str,
+    operations: &Value,
+) -> Result<(), OcError> {
+    let doc = json!({"hosts": {host_id: {"fingerprint": fingerprint, "operations": operations}}});
+    Policy::from_json(&doc.to_string())
+        .map(|_| ())
+        .map_err(|e| OcError::Invalid(e.to_string()))
+}
+
+fn validate_client_id(client_id: &str) -> Result<(), OcError> {
+    if client_id == GRANT_ALL_CLIENTS || is_valid_id(client_id) {
+        Ok(())
+    } else {
+        Err(OcError::Invalid(
+            "client_id must be '*' or a valid Id".into(),
+        ))
+    }
+}
+
+fn audit(
+    conn: &rusqlite::Connection,
+    actor: &str,
+    action: &str,
+    host_id: &str,
+    client_id: Option<&str>,
+    detail: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO openbot_grant_audit(actor,action,host_id,client_id,detail,at) VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![actor, action, host_id, client_id, detail, now],
+    )
+    .map(|_| ())
+}
+
+/// Pin a host to a fingerprint (`Some`), or unpin it and drop its grants
+/// (`None`). Every change is recorded in the audit table.
+pub fn set_host(
+    db: &crate::db::Db,
+    actor: &str,
+    host_id: &str,
+    fingerprint: Option<&str>,
+) -> Result<Value, OcError> {
+    if !is_valid_id(host_id) {
+        return Err(OcError::Invalid("host_id is not a valid Id".into()));
+    }
+    let now = crate::util::now_secs();
+    let mut conn = db.conn();
+    let tx = conn.transaction().map_err(unavailable)?;
+    match fingerprint {
+        Some(fp) => {
+            validate_host_entry(host_id, fp, &json!({}))?;
+            tx.execute(
+                "INSERT INTO openbot_hosts(host_id,fingerprint,required,updated_by,updated_at) VALUES(?1,?2,1,?3,?4)
+                 ON CONFLICT(host_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+                 updated_by=excluded.updated_by, updated_at=excluded.updated_at",
+                rusqlite::params![host_id, fp, actor, now],
+            )
+            .map_err(unavailable)?;
+            audit(&tx, actor, "pin_host", host_id, None, fp, now).map_err(unavailable)?;
+        }
+        None => {
+            tx.execute("DELETE FROM openbot_grants WHERE host_id=?1", [host_id])
+                .map_err(unavailable)?;
+            tx.execute("DELETE FROM openbot_hosts WHERE host_id=?1", [host_id])
+                .map_err(unavailable)?;
+            audit(&tx, actor, "unpin_host", host_id, None, "", now).map_err(unavailable)?;
+        }
+    }
+    tx.commit().map_err(unavailable)?;
+    Ok(json!({"hostId": host_id, "pinned": fingerprint.is_some()}))
+}
+
+/// Grant (`Some`, the operations document) or revoke (`None`) one client's
+/// operations on a pinned host. `GRANT_ALL_CLIENTS` applies to every caller.
+pub fn set_grant(
+    db: &crate::db::Db,
+    actor: &str,
+    host_id: &str,
+    client_id: &str,
+    operations: Option<&Value>,
+) -> Result<Value, OcError> {
+    validate_client_id(client_id)?;
+    let now = crate::util::now_secs();
+    let mut conn = db.conn();
+    let tx = conn.transaction().map_err(unavailable)?;
+    let fingerprint: String = tx
+        .query_row(
+            "SELECT fingerprint FROM openbot_hosts WHERE host_id=?1",
+            [host_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| OcError::NotFound("host is not pinned".into()))?;
+    match operations {
+        Some(ops) => {
+            validate_host_entry(host_id, &fingerprint, ops)?;
+            let text = ops.to_string();
+            tx.execute(
+                "INSERT INTO openbot_grants(host_id,client_id,operations,updated_by,updated_at) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(host_id,client_id) DO UPDATE SET operations=excluded.operations,
+                 updated_by=excluded.updated_by, updated_at=excluded.updated_at",
+                rusqlite::params![host_id, client_id, text, actor, now],
+            )
+            .map_err(unavailable)?;
+            audit(&tx, actor, "grant", host_id, Some(client_id), &text, now)
+                .map_err(unavailable)?;
+        }
+        None => {
+            tx.execute(
+                "DELETE FROM openbot_grants WHERE host_id=?1 AND client_id=?2",
+                rusqlite::params![host_id, client_id],
+            )
+            .map_err(unavailable)?;
+            audit(&tx, actor, "revoke", host_id, Some(client_id), "", now).map_err(unavailable)?;
+        }
+    }
+    tx.commit().map_err(unavailable)?;
+    Ok(json!({"hostId": host_id, "clientId": client_id, "granted": operations.is_some()}))
+}
+
+/// Pinned hosts, grants and the most recent audit records.
+pub fn list_policy(db: &crate::db::Db) -> Result<Value, OcError> {
+    let conn = db.conn();
+    let hosts = query_rows(
+        &conn,
+        "SELECT host_id,fingerprint,required,updated_by,updated_at FROM openbot_hosts ORDER BY host_id",
+        |r| {
+            Ok(
+                json!({"hostId": r.get::<_, String>(0)?, "fingerprint": r.get::<_, String>(1)?,
+                   "required": r.get::<_, i64>(2)? != 0, "updatedBy": r.get::<_, String>(3)?,
+                   "updatedAt": r.get::<_, i64>(4)?}),
+            )
+        },
+    )?;
+    let grants = query_rows(
+        &conn,
+        "SELECT host_id,client_id,operations,updated_by,updated_at FROM openbot_grants ORDER BY host_id,client_id",
+        |r| {
+            let ops: String = r.get(2)?;
+            Ok(
+                json!({"hostId": r.get::<_, String>(0)?, "clientId": r.get::<_, String>(1)?,
+                      "operations": serde_json::from_str::<Value>(&ops).unwrap_or(Value::Null),
+                      "updatedBy": r.get::<_, String>(3)?, "updatedAt": r.get::<_, i64>(4)?}),
+            )
+        },
+    )?;
+    let audit_rows = query_rows(
+        &conn,
+        "SELECT seq,actor,action,host_id,client_id,detail,at FROM openbot_grant_audit ORDER BY seq DESC LIMIT 100",
+        |r| {
+            Ok(
+                json!({"seq": r.get::<_, i64>(0)?, "actor": r.get::<_, String>(1)?,
+                      "action": r.get::<_, String>(2)?, "hostId": r.get::<_, String>(3)?,
+                      "clientId": r.get::<_, Option<String>>(4)?,
+                      "detail": r.get::<_, String>(5)?, "at": r.get::<_, i64>(6)?}),
+            )
+        },
+    )?;
+    Ok(json!({"hosts": hosts, "grants": grants, "audit": audit_rows}))
+}
+
+fn query_rows(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    map: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+) -> Result<Vec<Value>, OcError> {
+    let mut stmt = conn.prepare(sql).map_err(unavailable)?;
+    let rows = stmt.query_map([], |r| map(r)).map_err(unavailable)?;
+    rows.collect::<Result<_, _>>().map_err(unavailable)
+}
+
+fn unavailable(e: impl std::fmt::Display) -> OcError {
+    OcError::Unavailable(e.to_string())
+}
+
+/// The policy a caller sees: every pinned host, with the operations of
+/// the `*` grants united with the caller's own grants when `client` is
+/// given. Read from the database on every call.
+pub fn load_db_policy(db: &crate::db::Db, client: Option<&str>) -> anyhow::Result<Policy> {
+    let conn = db.conn();
+    let mut policy = Policy::default();
+    let mut stmt =
+        conn.prepare("SELECT host_id,fingerprint,required FROM openbot_hosts ORDER BY host_id")?;
+    let pins = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for pin in pins {
+        let (host_id, fingerprint, required) = pin?;
+        policy.hosts.insert(
+            host_id,
+            HostPolicy {
+                fingerprint,
+                required: required != 0,
+                operations: OperationsPolicy::default(),
+                channel_send_to: Default::default(),
+                send_to: Default::default(),
+            },
+        );
+    }
+    let mut stmt = conn.prepare(
+        "SELECT host_id,operations FROM openbot_grants WHERE client_id=?1 OR client_id=?2",
+    )?;
+    let grants = stmt.query_map(rusqlite::params![GRANT_ALL_CLIENTS, client], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for grant in grants {
+        let (host_id, operations) = grant?;
+        let parsed: OperationsPolicy = serde_json::from_str(&operations)?;
+        if let Some(host) = policy.hosts.get_mut(&host_id) {
+            host.operations.merge(&parsed);
+        }
+    }
+    Ok(policy)
+}
+
+/// One-time seed from the legacy policy file: its pins are inserted and each
+/// host's operations become a `*` grant. Runs once per database through the
+/// registry seed marker; the file is not read again after that.
+pub fn seed_policy_from_file(
+    db: &crate::db::Db,
+    path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let policy = match read_private_file(path).and_then(|text| Policy::from_json(&text)) {
+        Ok(policy) => policy,
         Err(e) => {
             tracing::warn!(
-                "openbot policy not loaded ({}): {}",
+                "openbot policy file not seeded ({}): {}",
                 path.display(),
                 e.kind()
             );
-            None
+            return Ok(());
         }
-    }
+    };
+    db.seed_once("openbot_hosts", "openbot_hosts", |conn, now| {
+        let mut n = 0;
+        for (host_id, host) in &policy.hosts {
+            n += conn.execute(
+                "INSERT OR IGNORE INTO openbot_hosts(host_id,fingerprint,required,updated_by,updated_at) VALUES(?1,?2,?3,'seed',?4)",
+                rusqlite::params![host_id, host.fingerprint, host.required as i64, now],
+            )?;
+            let ops = serde_json::to_string(&host.operations)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO openbot_grants(host_id,client_id,operations,updated_by,updated_at) VALUES(?1,'*',?2,'seed',?3)",
+                rusqlite::params![host_id, ops, now],
+            )?;
+            audit(conn, "seed", "seed", host_id, Some(GRANT_ALL_CLIENTS), "", now)?;
+        }
+        Ok(n)
+    })?;
+    Ok(())
 }
 
 /// Write a private file: a
@@ -2499,9 +2794,9 @@ pub struct OpenBotModule {
     /// Where the account API and signal endpoints come from; None only in
     /// tests that drive the module with a mock transport.
     pub endpoints: Option<EndpointSource>,
-    /// Policy file path, retained so check_service can re-read the
-    /// policy from disk on each check.
-    pub policy_path: Option<PathBuf>,
+    /// The server's policy source: the database (pins and grants, read on
+    /// every call). None only in tests, which set `policy` directly.
+    pub policy_db: Option<std::sync::Arc<crate::db::Db>>,
     /// Receipts + channel-feed store (state dir); None until
     /// STOA_OPENBOT_STATE_DIR is configured and opens.
     pub store: Option<std::sync::Arc<OpenBotStore>>,
@@ -2517,6 +2812,22 @@ pub struct OpenBotModule {
 }
 
 impl OpenBotModule {
+    /// The policy as seen now for `client` (its grants plus the `*` grants;
+    /// `None` means only `*`). Fail closed: None when the database cannot
+    /// be read.
+    pub fn current_policy(&self, client: Option<&str>) -> Option<Policy> {
+        match &self.policy_db {
+            Some(db) => match load_db_policy(db, client) {
+                Ok(policy) => Some(policy),
+                Err(e) => {
+                    tracing::warn!("openbot policy not loaded from the database: {e}");
+                    None
+                }
+            },
+            None => self.policy.clone(),
+        }
+    }
+
     pub fn catalog(&self) -> Value {
         json!({
             "core_tools": CORE_TOOLS,
@@ -2530,7 +2841,7 @@ impl OpenBotModule {
             ],
             "transport_configured": self.transport.is_some(),
             "endpoints_configured": self.endpoints.as_ref().is_some_and(|e| e().is_ok()),
-            "policy_configured": self.policy.is_some(),
+            "policy_configured": self.current_policy(None).is_some(),
             "store_configured": self.store.is_some(),
             "note": "Phases 1-4: policy engine, core read tools, \
                      send receipts/dedup, the channel-events feed, all \
@@ -2549,8 +2860,7 @@ impl OpenBotModule {
     /// Pinned host ids from the loaded policy (the selectable values
     /// for ServerFilter event types at the MCP Events boundary).
     pub fn pinned_host_ids(&self) -> Vec<String> {
-        self.policy
-            .as_ref()
+        self.current_policy(None)
             .map(|policy| policy.hosts.keys().cloned().collect())
             .unwrap_or_default()
     }
@@ -2605,15 +2915,16 @@ impl OpenBotModule {
             tracing::info!("openbot watch not started: no endpoint source");
             return;
         };
+        let policy_now = self.current_policy(None);
         let (Some(binary), Some(policy), Some(store)) = (
             self.peer_binary.clone(),
-            self.policy.clone(),
+            policy_now.clone(),
             self.store.clone(),
         ) else {
             tracing::info!(
                 "openbot watch not started: peer_binary={} policy={} store={}",
                 self.peer_binary.is_some(),
-                self.policy.is_some(),
+                policy_now.is_some(),
                 self.store.is_some()
             );
             return;
@@ -2671,7 +2982,7 @@ impl OpenBotModule {
         session: std::sync::Arc<dyn Fn() -> Result<String, OpenBotError> + Send + Sync>,
         config: WatchConfig,
     ) {
-        let (Some(policy), Some(store)) = (self.policy.clone(), self.store.clone()) else {
+        let (Some(policy), Some(store)) = (self.current_policy(None), self.store.clone()) else {
             return;
         };
         let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -2702,8 +3013,7 @@ impl OpenBotModule {
     /// (`login_required`, `discovery_failed`, `connected`), the
     /// verified/failed/optional_unavailable split and the exit-code
     /// mapping (`check_exit_code`) are as documented. The check
-    /// re-reads the configured policy file when a path is known and
-    /// otherwise uses the loaded policy.
+    /// verifies against the current database-backed policy.
     pub async fn check_service(&self) -> Result<Value, OpenBotError> {
         let mut tools: Vec<&str> = CORE_TOOLS.to_vec();
         tools.sort_unstable();
@@ -2737,22 +3047,9 @@ impl OpenBotModule {
         report["verified"] = json!([]);
         report["failed"] = json!([]);
         report["optional_unavailable"] = json!([]);
-        // Policy for verification: re-read from disk when a path is
-        // configured; a present-but-unreadable or invalid file fails
-        // the check.
-        let policy = match &self.policy_path {
-            Some(path) if path.is_file() => Some(
-                read_private_file(path)
-                    .and_then(|text| Policy::from_json(&text))
-                    .map_err(|_| {
-                        OpenBotError::Unavailable(
-                            "Private MCP handshake failed. Check the service, port and key file."
-                                .into(),
-                        )
-                    })?,
-            ),
-            _ => self.policy.clone(),
-        };
+        // Policy for verification: the database-backed policy as it is
+        // now (no startup snapshot).
+        let policy = self.current_policy(None);
         if let Some(policy) = policy {
             let fingerprints: std::collections::HashMap<&str, &str> = known
                 .iter()
@@ -2878,17 +3175,33 @@ impl OpenBotModule {
         host_id: Option<&str>,
         args: Value,
     ) -> Result<Value, OpenBotError> {
+        self.run_core_as(None, op, host_id, args).await
+    }
+
+    /// `run_core` for a named caller: operation tools are gated by that
+    /// client's grants (plus the `*` grants).
+    async fn run_core_as(
+        &self,
+        client: Option<&str>,
+        op: &str,
+        host_id: Option<&str>,
+        args: Value,
+    ) -> Result<Value, OpenBotError> {
         if op == "hosts" {
             return self.list_hosts().await;
         }
-        let policy = self.policy.as_ref().ok_or_else(|| {
-            OpenBotError::NotConfigured(
-                "openbot policy not configured (STOA_OPENBOT_POLICY_PATH)".into(),
-            )
-        })?;
-        let query = prepare_query(policy, op, host_id, args)?;
+        let policy = self.policy_or_err(client)?;
+        let query = prepare_query(&policy, op, host_id, args)?;
         let token = self.session_token()?;
         self.dispatch(host_id, &query, &token).await
+    }
+
+    fn policy_or_err(&self, client: Option<&str>) -> Result<Policy, OpenBotError> {
+        self.current_policy(client).ok_or_else(|| {
+            OpenBotError::NotConfigured(
+                "openbot policy not available (the policy database could not be read)".into(),
+            )
+        })
     }
 
     /// A receipted op (core sends now;
@@ -2902,12 +3215,18 @@ impl OpenBotModule {
         host_id: Option<&str>,
         args: Value,
     ) -> Result<Value, OpenBotError> {
-        let policy = self.policy.as_ref().ok_or_else(|| {
-            OpenBotError::NotConfigured(
-                "openbot policy not configured (STOA_OPENBOT_POLICY_PATH)".into(),
-            )
-        })?;
-        let query = prepare_query(policy, op, host_id, args)?;
+        self.run_receipted_as(None, op, host_id, args).await
+    }
+
+    async fn run_receipted_as(
+        &self,
+        client: Option<&str>,
+        op: &str,
+        host_id: Option<&str>,
+        args: Value,
+    ) -> Result<Value, OpenBotError> {
+        let policy = self.policy_or_err(client)?;
+        let query = prepare_query(&policy, op, host_id, args)?;
         let key = query
             .get("clientMessageId")
             .and_then(|v| v.as_str())
@@ -3054,11 +3373,7 @@ impl OpenBotModule {
         host_id: &str,
         packet: &Value,
     ) -> Result<Vec<Value>, OpenBotError> {
-        let policy = self.policy.as_ref().ok_or_else(|| {
-            OpenBotError::NotConfigured(
-                "openbot policy not configured (STOA_OPENBOT_POLICY_PATH)".into(),
-            )
-        })?;
+        let policy = self.policy_or_err(None)?;
         let host = policy
             .hosts
             .get(host_id)
@@ -3080,11 +3395,7 @@ impl OpenBotModule {
     /// policy's sorted host order (policy-file
     /// insertion order; the values are the same set).
     pub fn read_channel_events(&self, after: i64, limit: i64) -> Result<Value, OpenBotError> {
-        let policy = self.policy.as_ref().ok_or_else(|| {
-            OpenBotError::NotConfigured(
-                "openbot policy not configured (STOA_OPENBOT_POLICY_PATH)".into(),
-            )
-        })?;
+        let policy = self.policy_or_err(None)?;
         let limit = limit.clamp(1, 100);
         let pins: Vec<(String, String)> = policy
             .hosts
@@ -3238,6 +3549,7 @@ impl OpenBotModule {
     /// policyTools enrichment.
     pub async fn run_operation(
         &self,
+        client: Option<&str>,
         op: &str,
         host_id: &str,
         args: Value,
@@ -3247,12 +3559,8 @@ impl OpenBotModule {
         }
         let args = validate_operation_args(op, args)?;
         if op == "get_host_status" {
-            let mut result = self.run_core(op, Some(host_id), args).await?;
-            let policy = self.policy.as_ref().ok_or_else(|| {
-                OpenBotError::NotConfigured(
-                    "openbot policy not configured (STOA_OPENBOT_POLICY_PATH)".into(),
-                )
-            })?;
+            let mut result = self.run_core_as(client, op, Some(host_id), args).await?;
+            let policy = self.policy_or_err(client)?;
             let host = policy
                 .hosts
                 .get(host_id)
@@ -3267,9 +3575,9 @@ impl OpenBotModule {
             return Ok(result);
         }
         if is_read_op(op) {
-            return self.run_core(op, Some(host_id), args).await;
+            return self.run_core_as(client, op, Some(host_id), args).await;
         }
-        self.run_receipted(op, Some(host_id), args).await
+        self.run_receipted_as(client, op, Some(host_id), args).await
     }
 }
 
@@ -4355,7 +4663,7 @@ mod tests {
             )),
             peer_binary: None,
             endpoints: None,
-            policy_path: None,
+            policy_db: None,
             watch: WatchSupervisor::default(),
             change_sink: None,
         }
@@ -5318,7 +5626,7 @@ for await(const line of lines) {
             )),
             peer_binary: None,
             endpoints: None,
-            policy_path: None,
+            policy_db: None,
             watch: WatchSupervisor::default(),
             change_sink: None,
         }
@@ -6140,7 +6448,7 @@ for await(const line of lines) {
             )),
             peer_binary: None,
             endpoints: None,
-            policy_path: None,
+            policy_db: None,
             watch: WatchSupervisor::default(),
             change_sink: None,
         };
@@ -6326,7 +6634,7 @@ for await(const line of lines) {
             )),
             peer_binary: None,
             endpoints: None,
-            policy_path: None,
+            policy_db: None,
             watch: WatchSupervisor::default(),
             change_sink: None,
         };
@@ -6939,6 +7247,7 @@ for await(const line of lines) {
         // list_routines keeps ownerKind/ownerId (tool arguments).
         module
             .run_operation(
+                None,
                 "list_routines",
                 "one",
                 json!({"ownerKind": "channel", "ownerId": null, "offset": 0, "limit": 5}),
@@ -6954,6 +7263,7 @@ for await(const line of lines) {
         // read_routine maps the owner to agentId and drops ownerKind.
         module
             .run_operation(
+                None,
                 "read_routine",
                 "one",
                 json!({"ownerKind": "agent", "ownerId": "a", "routineId": "r", "offset": 0}),
@@ -6969,7 +7279,7 @@ for await(const line of lines) {
         // get_host_status enrichment: inspect-only host sees exactly
         // the INSPECT set in policyTools; the full host sees all 48.
         let three = module
-            .run_operation("get_host_status", "three", json!({}))
+            .run_operation(None, "get_host_status", "three", json!({}))
             .await
             .unwrap();
         let tools = three["policyTools"].as_array().unwrap();
@@ -6980,7 +7290,7 @@ for await(const line of lines) {
                 .all(|t| { INSPECT_OPS.contains(&t.as_str().unwrap_or_default()) })
         );
         let one = module
-            .run_operation("get_host_status", "one", json!({}))
+            .run_operation(None, "get_host_status", "one", json!({}))
             .await
             .unwrap();
         assert_eq!(one["policyTools"].as_array().unwrap().len(), 48);
@@ -6988,6 +7298,7 @@ for await(const line of lines) {
         let before = scripted.calls.lock().unwrap().len();
         let err = module
             .run_operation(
+                None,
                 "list_attention",
                 "two",
                 json!({"agentId": null, "kind": null, "offset": 0, "limit": 30}),
@@ -7023,7 +7334,7 @@ for await(const line of lines) {
         });
         let args = json!({"agentId": "a", "clientMessageId": TEST_UUID, "text": "work"});
         let receipt = module
-            .run_operation("start_thread", "one", args.clone())
+            .run_operation(None, "start_thread", "one", args.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -7033,7 +7344,7 @@ for await(const line of lines) {
         );
         // Replay returns the stored receipt with no second peer call.
         let replay = module
-            .run_operation("start_thread", "one", args.clone())
+            .run_operation(None, "start_thread", "one", args.clone())
             .await
             .unwrap();
         assert_eq!(replay, receipt);
@@ -7041,6 +7352,7 @@ for await(const line of lines) {
         // Same UUID, different inputs: conflict, still no new call.
         let err = module
             .run_operation(
+                None,
                 "start_thread",
                 "one",
                 json!({"agentId": "a", "clientMessageId": TEST_UUID, "text": "other"}),
@@ -7068,12 +7380,156 @@ for await(const line of lines) {
                           "reviewDigest": "a".repeat(64), "decision": "accept"});
         for _ in 0..2 {
             let err = module2
-                .run_operation("respond_to_approval", "one", args.clone())
+                .run_operation(None, "respond_to_approval", "one", args.clone())
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("uncertain"), "{err}");
         }
         assert_eq!(scripted2.calls.lock().unwrap().len(), 1);
         std::fs::remove_dir_all(&dir2).ok();
+    }
+}
+
+#[cfg(test)]
+mod policy_db_tests {
+    use super::*;
+    use crate::db::Db;
+
+    fn fresh_db() -> Db {
+        let db = Db::open_memory().unwrap();
+        ensure_policy_schema(&db).unwrap();
+        db
+    }
+
+    fn fp() -> String {
+        "e".repeat(64)
+    }
+
+    #[test]
+    fn star_grant_unites_with_the_callers_own_grant() {
+        let db = fresh_db();
+        set_host(&db, "admin", "one", Some(&fp())).unwrap();
+        set_grant(
+            &db,
+            "admin",
+            "one",
+            "*",
+            Some(&json!({"inspect": true, "agents": {"ag-1": ["routines"]}})),
+        )
+        .unwrap();
+        set_grant(
+            &db,
+            "admin",
+            "one",
+            "client-a",
+            Some(&json!({"channels": {"ch-1": ["tasks"]}})),
+        )
+        .unwrap();
+
+        let a = load_db_policy(&db, Some("client-a")).unwrap();
+        let ops = &a.hosts["one"].operations;
+        assert!(ops.inspect);
+        assert!(ops.agents.contains_key("ag-1"));
+        assert!(ops.channels.contains_key("ch-1"));
+
+        // Another client sees only the '*' grant; no grant at all sees the same.
+        let b = load_db_policy(&db, Some("client-b")).unwrap();
+        assert!(b.hosts["one"].operations.inspect);
+        assert!(b.hosts["one"].operations.channels.is_empty());
+        let anonymous = load_db_policy(&db, None).unwrap();
+        assert!(anonymous.hosts["one"].operations.channels.is_empty());
+        assert!(
+            anonymous.hosts["one"]
+                .operations
+                .agents
+                .contains_key("ag-1")
+        );
+    }
+
+    #[test]
+    fn grants_are_validated_and_need_a_pinned_host() {
+        let db = fresh_db();
+        assert!(set_grant(&db, "admin", "one", "*", Some(&json!({"inspect": true}))).is_err());
+        set_host(&db, "admin", "one", Some(&fp())).unwrap();
+        assert!(
+            set_grant(
+                &db,
+                "admin",
+                "one",
+                "*",
+                Some(&json!({"agents": {"ag-1": ["bogus"]}}))
+            )
+            .is_err()
+        );
+        assert!(set_grant(&db, "admin", "one", "*", Some(&json!({"unknown": true}))).is_err());
+        assert!(set_grant(&db, "admin", "one", "bad client id!", Some(&json!({}))).is_err());
+        assert!(set_host(&db, "admin", "one", Some("not-hex")).is_err());
+    }
+
+    #[test]
+    fn unpinning_removes_the_hosts_grants() {
+        let db = fresh_db();
+        set_host(&db, "admin", "one", Some(&fp())).unwrap();
+        set_grant(&db, "admin", "one", "*", Some(&json!({"inspect": true}))).unwrap();
+        set_host(&db, "admin", "one", None).unwrap();
+        let policy = load_db_policy(&db, None).unwrap();
+        assert!(policy.hosts.is_empty());
+        let listed = list_policy(&db).unwrap();
+        assert!(listed["grants"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_change_is_audited_with_actor_and_time() {
+        let db = fresh_db();
+        set_host(&db, "ops-admin", "one", Some(&fp())).unwrap();
+        set_grant(
+            &db,
+            "ops-admin",
+            "one",
+            "*",
+            Some(&json!({"inspect": true})),
+        )
+        .unwrap();
+        set_grant(&db, "ops-admin", "one", "*", None).unwrap();
+        let listed = list_policy(&db).unwrap();
+        let audit = listed["audit"].as_array().unwrap();
+        // Newest first.
+        assert_eq!(audit[0]["action"], "revoke");
+        assert_eq!(audit[1]["action"], "grant");
+        assert_eq!(audit[1]["actor"], "ops-admin");
+        assert_eq!(audit[1]["clientId"], "*");
+        assert!(audit[1]["at"].as_i64().unwrap() > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_seeds_the_database_once_and_is_not_read_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("stoa-obseed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.json");
+        let write = |doc: Value| {
+            std::fs::write(&path, doc.to_string()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write(json!({"hosts": {"one": {"fingerprint": fp(), "operations": {"inspect": true}}}}));
+
+        let db = fresh_db();
+        seed_policy_from_file(&db, Some(&path)).unwrap();
+        let seeded = load_db_policy(&db, None).unwrap();
+        assert!(seeded.hosts["one"].operations.inspect);
+
+        // An admin revokes the seeded grant; a later start with an edited
+        // file must neither restore it nor pin the new host.
+        set_grant(&db, "admin", "one", "*", None).unwrap();
+        write(json!({"hosts": {
+            "one": {"fingerprint": fp(), "operations": {"inspect": true}},
+            "two": {"fingerprint": "f".repeat(64)}
+        }}));
+        seed_policy_from_file(&db, Some(&path)).unwrap();
+        let after = load_db_policy(&db, None).unwrap();
+        assert!(!after.hosts["one"].operations.inspect);
+        assert!(!after.hosts.contains_key("two"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

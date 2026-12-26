@@ -464,7 +464,7 @@ impl Db {
     /// The marker survives deleting every row, so a later start never
     /// re-seeds what an admin removed. An empty seed leaves no marker so
     /// configuration added before the first real use can still seed.
-    fn seed_once(
+    pub(crate) fn seed_once(
         &self,
         kind: &str,
         table: &str,
