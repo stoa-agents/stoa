@@ -124,7 +124,7 @@ Scope is what a call needs. `any` means every authenticated caller. `tools/list`
 - `openbot.list_queue` (`openbot`): Read the host's bounded delivery window, holds, turn IDs and originating routine/run IDs.
 - `openbot.list_routine_runs` (`openbot`): Read recent run IDs, statuses, missed executions and delivery references for one routine.
 - `openbot.list_routines` (`openbot`): List schedules and webhook inventory by agent or channel. Omit owner_id to page through owners. Check coverage and errors for each owner. A paused routine alone is not an approval request.
-- `openbot.list_threads` (`openbot`): List an agent's native task IDs and states on a pinned host. Use the returned id as task_id.
+- `openbot.list_threads` (`openbot`): List an agent's native task IDs and states on a pinned host. Use the returned id as task_id. The main chat, when it has messages, is listed with id null and main true: omit task_id to read it.
 - `openbot.list_webhook_activity` (`openbot`): Inspect received webhook event types, outcome, timestamps and linked runs. No payloads or URLs.
 - `openbot.list_workflow_runs` (`openbot`): List workflow runs and steps waiting for approval, with the nextBefore cursor.
 - `openbot.list_workflows` (`openbot`): List workflow summaries with pause state and most recent run status.

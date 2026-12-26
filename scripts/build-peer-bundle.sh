@@ -46,6 +46,7 @@ node "$repo/scripts/peer-endpoints-transform.mjs" "$repo/peer/openbot-peer.mjs"
 printf 'self-test' | node "$repo/peer/openbot-peer.mjs" | grep -F '"ready":true' >/dev/null
 node "$repo/scripts/test-peer-turn-credentials.mjs" >/dev/null
 node "$repo/scripts/test-peer-conversation-tolerance.mjs" >/dev/null
+node "$repo/scripts/test-peer-conversation-paging.mjs" >/dev/null
 node "$repo/scripts/test-peer-endpoints.mjs" >/dev/null
 node "$repo/scripts/test-peer-endpoints-transform.mjs" >/dev/null
 echo "peer bundle regenerated from upstream $(cat "$repo/peer/UPSTREAM")"
