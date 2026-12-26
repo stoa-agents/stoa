@@ -140,22 +140,10 @@ struct Migration {
 /// generated reference all derive from this table. Version 1 is the
 /// baseline. Tables owned by a module without a history of its own (openbot,
 /// muse) are created when the module starts.
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        name: "baseline schema",
-        apply: |conn| conn.execute_batch(BASELINE_TABLES).map_err(Into::into),
-    },
-    Migration {
-        name: "confidential dynamic clients",
-        apply: |conn| {
-            conn.execute_batch(
-                "ALTER TABLE oauth_clients ADD COLUMN token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none';
-                 ALTER TABLE oauth_clients ADD COLUMN secret_sha256 TEXT;",
-            )
-            .map_err(Into::into)
-        },
-    },
-];
+const MIGRATIONS: &[Migration] = &[Migration {
+    name: "baseline schema",
+    apply: |conn| conn.execute_batch(BASELINE_TABLES).map_err(Into::into),
+}];
 
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -272,7 +260,9 @@ const BASELINE_TABLES: &str = "
            updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS oauth_clients(
            client_id TEXT PRIMARY KEY, client_name TEXT,
-           redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL);
+           redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL,
+           token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+           secret_sha256 TEXT);
          CREATE TABLE IF NOT EXISTS instabox_accounts(
            name TEXT PRIMARY KEY, api_base_url TEXT NOT NULL, credential_ref TEXT,
            enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,

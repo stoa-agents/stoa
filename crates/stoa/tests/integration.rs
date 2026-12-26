@@ -2397,6 +2397,7 @@ async fn confidential_client_token_requests_without_its_secret_are_refused() {
     let refused = [
         ("no secret", TokenAuth::Public),
         ("wrong secret", TokenAuth::Post("stoa_s_not-the-secret")),
+        ("empty secret", TokenAuth::Post("")),
         ("another client's secret", TokenAuth::Post(&other_secret)),
         // Registered as client_secret_post: a Basic secret is another method.
         ("secret in the wrong method", TokenAuth::Basic(&secret)),
@@ -2411,6 +2412,25 @@ async fn confidential_client_token_requests_without_its_secret_are_refused() {
         assert_eq!(body["error"], "invalid_client", "{case}");
         assert!(body.get("access_token").is_none(), "{case} issued tokens");
     }
+
+    // A secret in the query string is not read: it is the same as none.
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = h
+        .client
+        .post(format!("{}/token?client_secret={secret}", h.base))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", id.as_str()),
+            ("redirect_uri", "http://localhost:8123/callback"),
+            ("code_verifier", TEST_VERIFIER),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401, "query-string secret accepted");
 
     // The right secret still works after the refused attempts.
     let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
