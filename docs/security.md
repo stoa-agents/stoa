@@ -100,6 +100,26 @@ check (`cargo test -p stoa --test docs`).
   refused refresh does not revoke the refresh token.
   `test:integration::confidential_client_token_requests_without_its_secret_are_refused`
   `test:integration::client_secret_basic_is_honored_and_secret_is_checked_on_refresh`
+- A public client (no secret) that presents a client secret is refused, at the
+  token and revocation endpoints, rather than having the secret ignored. An
+  empty secret field counts as none.
+  `test:integration::public_client_presenting_a_secret_is_refused_on_token_and_revoke`
+- Token revocation authenticates the client by the rules of the token endpoint.
+  A token can be revoked only by the client it was issued to. Wrong or missing
+  credentials get the token endpoint's `invalid_client`; an unknown token, or
+  another client's, gets the same empty 200, so the response reveals nothing.
+  `test:integration::revoke_authenticates_the_client_and_only_the_issuing_client_revokes`
+- Dynamic client registration is rate-limited per source address with a bounded
+  in-memory counter (429 and `Retry-After` when exceeded; an IPv6 source is
+  counted by its /64), and the number of
+  registered clients is capped (403 at the cap). Both are set by
+  `STOA_REGISTER_RATE_PER_HOUR` and `STOA_REGISTER_MAX_CLIENTS`.
+  `test:integration::registration_is_rate_limited_per_source_with_retry_after`
+  `test:integration::registration_stops_at_the_global_client_cap`
+  `test:lib::register_limit::tests::per_source_limit_then_retry_after_counts_down`
+  `test:lib::register_limit::tests::full_map_of_live_sources_fails_closed_without_eviction`
+  `test:lib::register_limit::tests::memory_per_source_is_bounded_by_the_limit`
+  `test:lib::register_limit::tests::ipv6_sources_share_a_slash_64`
 - PKCE with S256 is required to authorize.
   `test:integration::pkce_s256_is_required`
 - `/mcp` refuses a request whose `Host` header is not in the allowlist

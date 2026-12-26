@@ -25,6 +25,7 @@ pub mod oauth;
 pub mod openbot;
 pub mod opencode;
 pub mod reference;
+pub mod register_limit;
 pub mod registry;
 pub mod registry_tools;
 pub mod tools;
@@ -101,6 +102,7 @@ pub struct AppState {
     pub jwks: Arc<JwksCache>,
     pub signing_key: Vec<u8>,
     pub local_auth: local_auth::LocalAuth,
+    pub register_limit: register_limit::RegisterLimiter,
     pub admin_sessions: admin_ui::AdminSessions,
     #[cfg(feature = "knock")]
     pub knock: Arc<knock::KnockService>,
@@ -231,9 +233,11 @@ impl AppState {
             )?),
         ));
         let local_auth = local_auth::LocalAuth::new(&config);
+        let register_limit = register_limit::RegisterLimiter::new(config.register_rate_per_hour);
         let state = Arc::new(AppState {
             jwks: Arc::new(JwksCache::new(http.clone())),
             local_auth,
+            register_limit,
             admin_sessions: admin_ui::AdminSessions::default(),
             config,
             db,

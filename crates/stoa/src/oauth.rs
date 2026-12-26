@@ -198,6 +198,8 @@ pub struct RegisterRequest {
 
 pub async fn register(
     State(state): State<Arc<AppState>>,
+    PeerAddr(peer): PeerAddr,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
     let cfg = &state.config;
@@ -207,6 +209,19 @@ pub async fn register(
             "not_found",
             "OAuth facade not enabled",
         );
+    }
+    // Every attempt past the facade check counts, valid or not.
+    let source = crate::register_limit::source_key(&client_ip_key(cfg, &headers, peer));
+    if let Err(retry_after) = state.register_limit.reserve(&source) {
+        let mut resp = oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many client registrations from this address; try again later",
+        );
+        if let Ok(value) = header::HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return resp;
     }
     if req.redirect_uris.is_empty() || req.redirect_uris.len() > 10 {
         return oauth_error(
@@ -251,13 +266,26 @@ pub async fn register(
         token_endpoint_auth_method: method.clone(),
         secret_sha256: client_secret.as_deref().map(sha256_hex),
     };
-    if let Err(e) = state.db.insert_client(&client) {
-        tracing::error!("client insert failed: {e}");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "registration failed",
-        );
+    match state
+        .db
+        .insert_client_capped(&client, cfg.register_max_clients)
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_error(
+                StatusCode::FORBIDDEN,
+                "registration_closed",
+                "the client registration limit of this server is reached",
+            );
+        }
+        Err(e) => {
+            tracing::error!("client insert failed: {e}");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "registration failed",
+            );
+        }
     }
     let mut body = json!({
         "client_id": client_id,
@@ -276,17 +304,20 @@ pub async fn register(
     with_no_store((StatusCode::CREATED, Json(body)).into_response())
 }
 
-/// Client authentication at the token endpoint (RFC 6749 section 2.3.1) for
-/// the authorization-code and refresh grants. A public client (no stored
-/// secret) passes; a confidential client must present its secret through the
-/// method it registered, compared in constant time against the stored hash.
+/// Client authentication (RFC 6749 section 2.3.1) at the token and revocation
+/// endpoints. A public client (no stored secret) authenticates by `client_id`
+/// alone, so presenting a secret it never received is refused rather than
+/// ignored. A confidential client must present its secret through the method
+/// it registered, compared in constant time against the stored hash.
 fn client_authenticated(
     client: &OAuthClient,
     basic: Option<&(String, String)>,
     form_secret: Option<&str>,
 ) -> bool {
     let Some(stored) = client.secret_sha256.as_deref() else {
-        return true;
+        let presented_basic = basic.is_some_and(|(_, secret)| !secret.is_empty());
+        let presented_form = form_secret.is_some_and(|secret| !secret.is_empty());
+        return !presented_basic && !presented_form;
     };
     let presented = match client.token_endpoint_auth_method.as_str() {
         "client_secret_basic" => basic
@@ -1328,10 +1359,41 @@ pub async fn token(
 #[derive(Debug, Deserialize)]
 pub struct RevokeForm {
     pub token: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
 }
 
-pub async fn revoke(State(state): State<Arc<AppState>>, Form(form): Form<RevokeForm>) -> Response {
-    let _ = state.db.revoke_refresh(&sha256_hex(&form.token));
+/// Token revocation (RFC 7009). The caller authenticates as a client first,
+/// with the same rules as the token endpoint, and may revoke only refresh
+/// tokens issued to that client. Any other token, including an unknown one,
+/// gets the same empty 200, so the response does not reveal which tokens exist.
+pub async fn revoke(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    let basic = basic_credentials(&headers);
+    let client_id = form
+        .client_id
+        .clone()
+        .or_else(|| basic.as_ref().map(|(id, _)| id.clone()));
+    let Some(client_id) = client_id else {
+        return invalid_client();
+    };
+    let Ok(Some(client)) = state.db.get_client(&client_id) else {
+        return invalid_client();
+    };
+    if !client_authenticated(&client, basic.as_ref(), form.client_secret.as_deref()) {
+        return invalid_client();
+    }
+    let hash = sha256_hex(&form.token);
+    if let Ok(Some(record)) = state.db.get_refresh(&hash)
+        && record.client_id == client.client_id
+    {
+        let _ = state.db.revoke_refresh(&hash);
+    }
     StatusCode::OK.into_response()
 }
 
