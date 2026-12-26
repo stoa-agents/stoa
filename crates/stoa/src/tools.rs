@@ -411,6 +411,19 @@ pub struct RegisterSubscriberParams {
     /// one keeps signing alongside it for the rotation window.
     #[serde(default)]
     pub rotate_secret: Option<bool>,
+    /// Lifetime for a new registration in positive whole seconds. Omit for a permanent label.
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub ttl_seconds: Option<i64>,
+}
+
+#[cfg(feature = "knock")]
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenewSubscriberParams {
+    pub label: String,
+    /// New lifetime in positive whole seconds from the time of renewal.
+    #[schemars(range(min = 1))]
+    pub ttl_seconds: i64,
 }
 
 #[cfg(feature = "knock")]
@@ -2468,7 +2481,7 @@ impl StoaServer {
 
     #[tool(
         name = "knock.register_subscriber",
-        description = "Claim/update a subscriber label bound to your authenticated principal and client. A label owned by another principal — or by another client of your principal — is rejected. Webhook backend: pass `secret` (whsec_...) or omit it to get a generated signing secret returned once; it is never shown again. Rotate with `secret` or `rotate_secret` (old secret dual-signs for an hour)."
+        description = "Claim/update a label bound to your principal and client. For a new label, optional positive ttl_seconds sets its lifetime. Returns expires_at (Unix seconds, null for permanent). Updates preserve expiry. Use knock.renew_subscriber to renew before expiry. Expiry removes inbox messages and event subscriptions. An event subscription cannot extend a label. Keep temporary labels out of shared guidance. For webhooks, supply secret (whsec_...) or receive a generated secret once. Rotate with secret or rotate_secret (dual signing for one hour)."
     )]
     async fn knock_register_subscriber(
         &self,
@@ -2480,7 +2493,7 @@ impl StoaServer {
         let reg = self
             .state
             .knock
-            .register_subscriber(
+            .register_subscriber_with_ttl(
                 &auth.principal(),
                 auth.client_id.as_deref(),
                 auth.has(SCOPE_KNOCK_ADMIN),
@@ -2489,16 +2502,42 @@ impl StoaServer {
                 p.endpoint_url.as_deref(),
                 p.secret.as_deref(),
                 p.rotate_secret.unwrap_or(false),
+                p.ttl_seconds,
             )
             .map_err(knock_err)?;
         let sub_ = &reg.subscriber;
-        let mut out =
-            json!({"label": sub_.label, "backend": sub_.backend, "created_at": sub_.created_at});
+        let mut out = json!({"label": sub_.label, "backend": sub_.backend,
+            "created_at": sub_.created_at, "expires_at": sub_.expires_at});
         if let Some(secret) = reg.generated_secret {
             out["signing_secret"] = json!(secret);
             out["signing_secret_note"] = json!("shown once; store it now");
         }
         ok(out)
+    }
+
+    #[tool(
+        name = "knock.renew_subscriber",
+        description = "Renew an unexpired temporary label you own (or any temporary label with knock.admin). Set ttl_seconds to a positive integer measured from now. Returns expires_at in Unix seconds. Renew event subscriptions separately. Use knock.unregister_subscriber to remove a label immediately."
+    )]
+    async fn knock_renew_subscriber(
+        &self,
+        Parameters(p): Parameters<RenewSubscriberParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_KNOCK_SEND)?;
+        let expires_at = self
+            .state
+            .knock
+            .renew_subscriber(
+                &auth.principal(),
+                auth.client_id.as_deref(),
+                auth.has(SCOPE_KNOCK_ADMIN),
+                &p.label,
+                p.ttl_seconds,
+            )
+            .map_err(knock_err)?;
+        ok(json!({"label": p.label, "expires_at": expires_at}))
     }
 
     #[tool(

@@ -285,6 +285,170 @@ fn structured(value: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn temporary_subscriber_renewal_is_explicit_and_owner_only() {
+    let h = spawn_harness(60).await;
+    let register = "knock.register_subscriber";
+    let renew = "knock.renew_subscriber";
+    let args = json!({"label": "short", "backend": "inbox"});
+    for ttl in [json!(0), json!(-1), json!(0.5), json!(i64::MAX)] {
+        let mut invalid = args.clone();
+        invalid["ttl_seconds"] = ttl;
+        let (_, v) = h.tool(ALICE, register, invalid).await;
+        assert!(
+            v.get("error").is_some() || v["result"]["isError"] == true,
+            "{v}"
+        );
+    }
+    let mut temporary = args.clone();
+    temporary["ttl_seconds"] = json!(120);
+    let registered = structured(&h.tool(ALICE, register, temporary).await.1);
+    let expiry = registered["created_at"].as_i64().unwrap() + 120;
+    assert_eq!(registered["expires_at"], expiry);
+    let updated = structured(&h.tool(ALICE, register, args.clone()).await.1);
+    assert_eq!(updated["expires_at"], expiry);
+    let request = json!({"label": "short", "ttl_seconds": 240});
+    for key in [BOB, UNSCOPED] {
+        let (_, v) = h.tool(key, renew, request.clone()).await;
+        assert!(v.get("error").is_some(), "{v}");
+    }
+    let renewed = structured(&h.tool(ALICE, renew, request.clone()).await.1);
+    assert!(renewed["expires_at"].as_i64().unwrap() >= expiry + 120);
+    let by_admin = structured(&h.tool(KNOCK_ADMIN, renew, request.clone()).await.1);
+    assert!(by_admin["expires_at"].as_i64().unwrap() >= expiry + 120);
+    let (_, v) = h
+        .tool(
+            ALICE,
+            "knock.unregister_subscriber",
+            json!({"label": "short"}),
+        )
+        .await;
+    assert_eq!(structured(&v)["removed"], true);
+    let (_, v) = h.tool(ALICE, renew, request.clone()).await;
+    assert!(v.get("error").is_some(), "{v}");
+    let permanent = structured(&h.tool(ALICE, register, args).await.1);
+    assert!(permanent["expires_at"].is_null());
+    let (_, v) = h.tool(ALICE, renew, request).await;
+    assert!(v.get("error").is_some(), "{v}");
+}
+
+#[tokio::test]
+async fn event_subscriptions_cannot_extend_or_follow_an_expired_label() {
+    let h = spawn_harness(60).await;
+    let cb = Arc::new(Mutex::new(Callback::default()));
+    let hook = spawn_callback(cb.clone()).await;
+    let args = json!({"label":"dot","backend":"mcp-events","ttl_seconds":600});
+    let reg = structured(
+        &h.tool(ALICE, "knock.register_subscriber", args.clone())
+            .await
+            .1,
+    );
+    let mut params = subscribe_params(&hook, WHSEC);
+    params["ttlMs"] = Value::Null;
+    let (_, v) = h.rpc(ALICE, "events/subscribe", params.clone()).await;
+    assert_eq!(
+        v["result"]["refreshBefore"],
+        stoa::util::iso8601_utc(reg["expires_at"].as_i64().unwrap()),
+        "{v}"
+    );
+    params["ttlMs"] = json!(i64::MAX);
+    let (_, capped) = h.rpc(ALICE, "events/subscribe", params.clone()).await;
+    assert_eq!(
+        capped["result"]["refreshBefore"],
+        v["result"]["refreshBefore"]
+    );
+    let db = rusqlite::Connection::open(h.dir.join("data/stoa.sqlite")).unwrap();
+    // Move the persisted deadline into the past without a wall-clock sleep.
+    db.execute(
+        "UPDATE knock_subscribers SET expires_at=1 WHERE label='dot'",
+        [],
+    )
+    .unwrap();
+    let (_, v) = h.rpc(ALICE, "events/subscribe", params).await;
+    assert!(v.get("error").is_some(), "{v}");
+    assert_eq!(challenge_hits(&cb).len(), 1);
+    let (_, v) = h
+        .tool(SENDER, "knock.send", envelope("dot", "expired"))
+        .await;
+    assert!(v.get("error").is_some(), "{v}");
+    let listed = structured(&h.tool(SENDER, "knock.list_subscribers", json!({})).await.1);
+    assert_eq!(listed["subscribers"], json!([]));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM knock_events_subscriptions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let fresh = structured(&h.tool(BOB, "knock.register_subscriber", args).await.1);
+    assert_eq!(fresh["label"], "dot");
+    let (_, v) = h
+        .tool(SENDER, "knock.send", envelope("dot", "expired"))
+        .await;
+    assert_eq!(structured(&v)["status"], "failed");
+    assert!(message_hits(&cb).is_empty());
+}
+
+#[tokio::test]
+async fn verified_callback_cannot_attach_to_a_reclaimed_label() {
+    let h = spawn_harness(60).await;
+    let args = json!({"label":"dot","backend":"mcp-events","ttl_seconds":600});
+    let _ = structured(
+        &h.tool(ALICE, "knock.register_subscriber", args.clone())
+            .await
+            .1,
+    );
+    // Hold the challenge open until a different generation exists, with
+    // the same label, owner, client and backend. Only its ID differs.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/hook",
+        post({
+            let started = started.clone();
+            let release = release.clone();
+            move |Json(body): Json<Value>| async move {
+                started.notify_one();
+                release.notified().await;
+                Json(json!({"challenge":body["challenge"]}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let subscribe = h.rpc(ALICE, "events/subscribe", subscribe_params(&url, WHSEC));
+    let reclaim = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(h.dir.join("data/stoa.sqlite")).unwrap();
+        db.execute(
+            "UPDATE knock_subscribers SET expires_at=1 WHERE label='dot'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let _ = structured(&h.tool(ALICE, "knock.register_subscriber", args).await.1);
+        release.notify_one();
+    };
+    let ((_, v), ()) = tokio::join!(subscribe, reclaim);
+    server.abort();
+    assert!(v.get("error").is_some(), "{v}");
+    let db = rusqlite::Connection::open(h.dir.join("data/stoa.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM knock_events_subscriptions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_dir(h.dir.join("data/knock-secrets"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn webhook_delivery_dedup_and_guardrails() {
     let h = spawn_harness(60).await;
     let cb = Arc::new(Mutex::new(Callback::default()));

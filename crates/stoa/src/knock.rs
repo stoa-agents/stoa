@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rand::RngCore;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -305,6 +305,12 @@ impl std::fmt::Display for KnockError {
 }
 impl std::error::Error for KnockError {}
 
+impl From<rusqlite::Error> for KnockError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Delivery(err.to_string())
+    }
+}
+
 impl KnockError {
     pub fn kind(&self) -> &'static str {
         match self {
@@ -361,6 +367,10 @@ pub struct Subscriber {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint_url: Option<String>,
     pub created_at: i64,
+    pub expires_at: Option<i64>,
+    /// Changes when a name is reclaimed, even in the same second.
+    #[serde(skip)]
+    pub registration_id: String,
 }
 
 /// Result of registering a label. `generated_secret` is set only when the
@@ -408,6 +418,7 @@ impl Default for KnockSettings {
 
 pub struct KnockService {
     db: Arc<Db>,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Where MCP Events signing secrets live as 0600 files; the DB holds
     /// only the credential_ref (file name), never the secret value.
     secret_store_dir: PathBuf,
@@ -637,6 +648,40 @@ fn is_owner(sub: &Subscriber, principal: &str, client_id: Option<&str>) -> bool 
         && (sub.owner_client_id.is_none() || sub.owner_client_id.as_deref() == client_id)
 }
 
+fn registration_deadline(now: i64, ttl_seconds: i64) -> KResult<i64> {
+    now.checked_add(ttl_seconds)
+        .filter(|_| ttl_seconds > 0)
+        .ok_or_else(|| {
+            KnockError::Invalid("ttl_seconds must be a positive lifetime in seconds".into())
+        })
+}
+
+// Permanent labels retain their established derivation. A temporary
+// registration can expire without the owner's involvement, so its new
+// owner must never get the previous generation's derived signing secret.
+fn signing_label(label: &str, registration_id: &str, expires_at: Option<i64>) -> String {
+    if expires_at.is_some() {
+        format!("{label}:{registration_id}")
+    } else {
+        label.to_owned()
+    }
+}
+
+fn require_owner(
+    sub: &Subscriber,
+    principal: &str,
+    client_id: Option<&str>,
+    admin: bool,
+) -> KResult<()> {
+    if admin || is_owner(sub, principal, client_id) {
+        return Ok(());
+    }
+    Err(KnockError::Forbidden(format!(
+        "label {} is owned by another principal or client",
+        sub.label
+    )))
+}
+
 impl KnockService {
     pub fn new(
         db: Arc<Db>,
@@ -652,6 +697,7 @@ impl KnockService {
         }
         Ok(Arc::new(KnockService {
             db,
+            clock: Arc::new(now_secs),
             secret_store_dir,
             settings,
             rate: Mutex::new(HashMap::new()),
@@ -698,31 +744,90 @@ impl KnockService {
 
     /// Current and still-valid previous webhook secrets for a label.
     fn stored_webhook_secrets(
-        &self,
+        conn: &Connection,
         label: &str,
     ) -> KResult<(Option<String>, Option<String>, Option<i64>)> {
-        self.db
-            .conn()
-            .query_row(
-                "SELECT signing_secret,prev_signing_secret,prev_secret_expires_at \
+        conn.query_row(
+            "SELECT signing_secret,prev_signing_secret,prev_secret_expires_at \
                  FROM knock_subscribers WHERE label=?1",
-                params![label],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| KnockError::Delivery(e.to_string()))
-            .map(|o| o.unwrap_or((None, None, None)))
+            params![label],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| KnockError::Delivery(e.to_string()))
+        .map(|o| o.unwrap_or((None, None, None)))
     }
 
     // ---- subscriber registry ----
 
+    fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    // Expiry and explicit unregister have the same effect. Keep the
+    // registration locked until its messages and callbacks are gone, so a
+    // new owner cannot race cleanup or inherit delivery deduplication.
+    fn remove_registration(&self, conn: &Connection, label: &str) -> KResult<()> {
+        let mut stmt = conn.prepare(
+            "SELECT credential_ref,prev_credential_ref FROM knock_events_subscriptions WHERE label=?1"
+        )?;
+        let files = stmt
+            .query_map([label], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        conn.execute(
+            "DELETE FROM knock_events_subscriptions WHERE label=?1",
+            [label],
+        )?;
+        conn.execute("DELETE FROM knock_inbox WHERE label=?1", [label])?;
+        conn.execute("DELETE FROM knock_deliveries WHERE to_label=?1", [label])?;
+        conn.execute("DELETE FROM knock_subscribers WHERE label=?1", [label])?;
+        for (current, previous) in files {
+            for name in std::iter::once(current).chain(previous) {
+                if validate_credential_ref(&name).is_ok() {
+                    let _ = std::fs::remove_file(self.secret_store_dir.join(name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweep due rows on access, including after restart. Read-only
+    /// requests need no write transaction while nothing is due.
+    fn purge_expired(&self) -> KResult<()> {
+        let mut conn = self.db.conn();
+        let now = self.now();
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM knock_subscribers WHERE expires_at<=?1)",
+            [now],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let due = tx
+            .prepare("SELECT label FROM knock_subscribers WHERE expires_at<=?1")?
+            .query_map([now], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for label in due {
+            self.remove_registration(&tx, &label)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn get_subscriber(&self, label: &str) -> KResult<Option<Subscriber>> {
-        let conn = self.db.conn();
+        self.purge_expired()?;
+        Self::subscriber_on(&self.db.conn(), label, self.now())
+    }
+
+    fn subscriber_on(conn: &Connection, label: &str, now: i64) -> KResult<Option<Subscriber>> {
         let row = conn
             .query_row(
-                "SELECT label,backend,owner_principal,endpoint_url,created_at,owner_client_id \
-                 FROM knock_subscribers WHERE label=?1",
-                params![label],
+                "SELECT label,backend,owner_principal,endpoint_url,created_at,owner_client_id,expires_at,registration_id \
+                 FROM knock_subscribers WHERE label=?1 AND (expires_at IS NULL OR expires_at>?2)",
+                params![label,now],
                 |r| {
                     Ok(Subscriber {
                         label: r.get(0)?,
@@ -731,6 +836,8 @@ impl KnockService {
                         endpoint_url: r.get(3)?,
                         created_at: r.get(4)?,
                         owner_client_id: r.get(5)?,
+                        expires_at: r.get(6)?,
+                        registration_id: r.get(7)?,
                     })
                 },
             )
@@ -757,6 +864,32 @@ impl KnockService {
         endpoint_url: Option<&str>,
         secret: Option<&str>,
         rotate_secret: bool,
+    ) -> KResult<Registration> {
+        self.register_subscriber_with_ttl(
+            principal,
+            client_id,
+            admin,
+            label,
+            backend,
+            endpoint_url,
+            secret,
+            rotate_secret,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_subscriber_with_ttl(
+        &self,
+        principal: &str,
+        client_id: Option<&str>,
+        admin: bool,
+        label: &str,
+        backend: &str,
+        endpoint_url: Option<&str>,
+        secret: Option<&str>,
+        rotate_secret: bool,
+        ttl_seconds: Option<i64>,
     ) -> KResult<Registration> {
         validate_label(label)?;
         match backend {
@@ -785,15 +918,21 @@ impl KnockService {
             }
             other => return invalid(format!("unknown backend {other}")),
         }
-        let existing = self.get_subscriber(label)?;
-        if let Some(existing) = &existing
-            && !is_owner(existing, principal, client_id)
-            && !admin
-        {
-            return Err(KnockError::Forbidden(format!(
-                "label {label} is owned by another principal or client"
-            )));
-        }
+        let mut conn = self.db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = self.now();
+        let expires_at = ttl_seconds
+            .map(|n| registration_deadline(now, n))
+            .transpose()?;
+        let existing = Self::subscriber_on(&tx, label, now)?;
+        let (registration_id, expires_at) = if let Some(existing) = &existing {
+            require_owner(existing, principal, client_id, admin)?;
+            (existing.registration_id.clone(), existing.expires_at)
+        } else {
+            // A prior generation may have expired without another read.
+            self.remove_registration(&tx, label)?;
+            (hex(&rand::random::<[u8; 16]>()), expires_at)
+        };
         // The binding is (re)written only by a caller who owns the label
         // under the predicate (or claims it fresh): that is what binds an
         // unbound label to the client that re-registers it. An
@@ -802,22 +941,22 @@ impl KnockService {
             .as_ref()
             .map(|e| is_owner(e, principal, client_id))
             .unwrap_or(true);
-        let now = now_secs();
 
         // Webhook signing secret: keep, supply, rotate, or mint.
         let mut generated_secret = None;
         let (mut cur, mut prev, mut prev_exp): (Option<String>, Option<String>, Option<i64>) =
             (None, None, None);
         if backend == BACKEND_WEBHOOK {
-            let (old, old_prev, old_exp) = self.stored_webhook_secrets(label)?;
+            let signing_label = signing_label(label, &registration_id, expires_at);
+            let (old, old_prev, old_exp) = Self::stored_webhook_secrets(&tx, label)?;
             let new: Option<(String, Option<String>)> = match (secret, rotate_secret) {
                 (Some(s), _) => Some((s.to_string(), None)),
                 (None, true) => {
-                    let (stored, shown) = self.mint_webhook_secret(label, old.as_deref());
+                    let (stored, shown) = self.mint_webhook_secret(&signing_label, old.as_deref());
                     Some((stored, Some(shown)))
                 }
                 (None, false) if old.is_none() => {
-                    let (stored, shown) = self.mint_webhook_secret(label, None);
+                    let (stored, shown) = self.mint_webhook_secret(&signing_label, None);
                     Some((stored, Some(shown)))
                 }
                 (None, false) => None,
@@ -838,11 +977,10 @@ impl KnockService {
                 }
             }
         }
-        self.db
-            .conn()
-            .execute(
-                "INSERT INTO knock_subscribers(label,backend,owner_principal,endpoint_url,created_at,owner_client_id,signing_secret,prev_signing_secret,prev_secret_expires_at) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+        // Updating a registration never changes its lifetime or generation.
+        tx.execute(
+                "INSERT INTO knock_subscribers(label,backend,owner_principal,endpoint_url,created_at,owner_client_id,signing_secret,prev_signing_secret,prev_secret_expires_at,expires_at,registration_id) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) \
                  ON CONFLICT(label) DO UPDATE SET backend=excluded.backend, \
                    endpoint_url=excluded.endpoint_url, \
                    signing_secret=excluded.signing_secret, \
@@ -857,26 +995,54 @@ impl KnockService {
                     client_id,
                     cur,
                     prev,
-                    prev_exp
+                    prev_exp,
+                    expires_at,
+                    registration_id
                 ],
             )
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
         if caller_owns {
-            self.db
-                .conn()
-                .execute(
-                    "UPDATE knock_subscribers SET owner_client_id=?1 WHERE label=?2",
-                    params![client_id, label],
-                )
-                .map_err(|e| KnockError::Delivery(e.to_string()))?;
+            tx.execute(
+                "UPDATE knock_subscribers SET owner_client_id=?1 WHERE label=?2",
+                params![client_id, label],
+            )
+            .map_err(|e| KnockError::Delivery(e.to_string()))?;
         }
-        let subscriber = self
-            .get_subscriber(label)?
+        let subscriber = Self::subscriber_on(&tx, label, now)?
             .ok_or_else(|| KnockError::Delivery("subscriber vanished".into()))?;
+        tx.commit()?;
         Ok(Registration {
             subscriber,
             generated_secret,
         })
+    }
+
+    pub fn renew_subscriber(
+        &self,
+        principal: &str,
+        client_id: Option<&str>,
+        admin: bool,
+        label: &str,
+        ttl_seconds: i64,
+    ) -> KResult<i64> {
+        validate_label(label)?;
+        self.purge_expired()?;
+        let mut conn = self.db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = self.now();
+        let expiry = registration_deadline(now, ttl_seconds)?;
+        let sub = Self::subscriber_on(&tx, label, now)?
+            .ok_or_else(|| KnockError::NotFound(format!("no subscriber {label}")))?;
+        require_owner(&sub, principal, client_id, admin)?;
+        if sub.expires_at.is_none() {
+            return invalid("permanent labels cannot be renewed");
+        }
+        tx.execute(
+            "UPDATE knock_subscribers SET expires_at=?1 WHERE label=?2",
+            params![expiry, label],
+        )?;
+        tx.commit()?;
+        Ok(expiry)
     }
 
     pub fn unregister_subscriber(
@@ -886,44 +1052,28 @@ impl KnockService {
         admin: bool,
         label: &str,
     ) -> KResult<bool> {
-        let Some(existing) = self.get_subscriber(label)? else {
+        self.purge_expired()?;
+        let mut conn = self.db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(existing) = Self::subscriber_on(&tx, label, self.now())? else {
             return Ok(false);
         };
-        if !is_owner(&existing, principal, client_id) && !admin {
-            return Err(KnockError::Forbidden(format!(
-                "label {label} is owned by another principal or client"
-            )));
-        }
-        for sub in self.events_subscriptions_for(label)? {
-            self.delete_events_subscription(&sub.id)?;
-        }
-        // Propagate, never swallow: if the stored rows survive while
-        // the subscriber row is deleted, a future owner of this label
-        // would inherit the previous owner's messages.
-        self.db
-            .conn()
-            .execute("DELETE FROM knock_inbox WHERE label=?1", params![label])
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        let n = self
-            .db
-            .conn()
-            .execute(
-                "DELETE FROM knock_subscribers WHERE label=?1",
-                params![label],
-            )
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        Ok(n > 0)
+        require_owner(&existing, principal, client_id, admin)?;
+        self.remove_registration(&tx, label)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Discovery view: label + backend only. Endpoints, credential refs and
     /// owner principals are not other clients' business.
     pub fn list_subscribers(&self) -> KResult<Vec<Value>> {
+        self.purge_expired()?;
         let conn = self.db.conn();
         let mut stmt = conn
-            .prepare("SELECT label,backend,created_at FROM knock_subscribers ORDER BY label")
+            .prepare("SELECT label,backend,created_at FROM knock_subscribers WHERE expires_at IS NULL OR expires_at>?1 ORDER BY label")
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([self.now()], |r| {
                 Ok(json!({
                     "label": r.get::<_, String>(0)?,
                     "backend": r.get::<_, String>(1)?,
@@ -938,25 +1088,20 @@ impl KnockService {
         Ok(out)
     }
 
-    fn owned_labels(&self, principal: &str, client_id: Option<&str>) -> KResult<Vec<String>> {
-        let conn = self.db.conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT label FROM knock_subscribers WHERE owner_principal=?1 \
-                 AND (owner_client_id IS NULL OR owner_client_id=?2) ORDER BY label",
-            )
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![principal, client_id], |r| r.get::<_, String>(0))
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| KnockError::Delivery(e.to_string()))?);
-        }
-        Ok(out)
-    }
-
     // ---- send path ----
+
+    fn require_current(conn: &Connection, sub: &Subscriber, now: i64) -> KResult<()> {
+        if Self::subscriber_on(conn, &sub.label, now)?.is_some_and(|s| {
+            s.registration_id == sub.registration_id
+                && s.backend == sub.backend
+                && s.endpoint_url == sub.endpoint_url
+        }) {
+            return Ok(());
+        }
+        Err(KnockError::NotFound(
+            "subscriber registration ended or changed".into(),
+        ))
+    }
 
     fn check_rate(&self, sender: &str) -> KResult<()> {
         let now = Instant::now();
@@ -987,57 +1132,47 @@ impl KnockService {
         include_read: bool,
         limit: i64,
     ) -> KResult<Vec<Value>> {
-        let labels = match label {
-            Some(l) => {
-                let sub = self
-                    .get_subscriber(l)?
-                    .ok_or_else(|| KnockError::NotFound(format!("no subscriber {l}")))?;
-                if !is_owner(&sub, principal, client_id) {
-                    return Err(KnockError::Forbidden(format!(
-                        "label {l} is owned by another principal or client"
-                    )));
-                }
-                vec![l.to_string()]
-            }
-            None => self.owned_labels(principal, client_id)?,
-        };
-        if labels.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = labels.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let read_filter = if include_read {
-            ""
-        } else {
-            " AND read_at IS NULL"
-        };
-        let sql = format!(
-            "SELECT event_id,label,envelope,received_at,read_at FROM knock_inbox \
-             WHERE label IN ({placeholders}){read_filter} \
-             ORDER BY received_at DESC, event_id DESC LIMIT ?"
-        );
+        self.purge_expired()?;
         let conn = self.db.conn();
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        for l in &labels {
-            params.push(l);
+        let now = self.now();
+        if let Some(l) = label {
+            let sub = Self::subscriber_on(&conn, l, now)?
+                .ok_or_else(|| KnockError::NotFound(format!("no subscriber {l}")))?;
+            require_owner(&sub, principal, client_id, false)?;
         }
-        let limit = limit.clamp(1, 200);
-        params.push(&limit);
+        // Check ownership in the query itself so a reclaimed name cannot
+        // be used to read the next owner's messages.
+        let mut stmt = conn.prepare(
+            "SELECT event_id,i.label,envelope,received_at,read_at FROM knock_inbox i \
+             JOIN knock_subscribers s ON s.label=i.label \
+             WHERE (?1 IS NULL OR i.label=?1) AND (?2 OR read_at IS NULL) \
+             AND s.owner_principal=?3 AND (s.owner_client_id IS NULL OR s.owner_client_id=?4) \
+             AND (s.expires_at IS NULL OR s.expires_at>?5) \
+             ORDER BY received_at DESC, event_id DESC LIMIT ?6",
+        )?;
         let rows = stmt
-            .query_map(params.as_slice(), |r| {
-                let raw: String = r.get(2)?;
-                let envelope: Value =
-                    serde_json::from_str(&raw).unwrap_or_else(|_| json!({"raw": raw}));
-                Ok(json!({
-                    "event_id": r.get::<_, String>(0)?,
-                    "label": r.get::<_, String>(1)?,
-                    "envelope": envelope,
-                    "received_at": r.get::<_, i64>(3)?,
-                    "read_at": r.get::<_, Option<i64>>(4)?,
-                }))
-            })
+            .query_map(
+                params![
+                    label,
+                    include_read,
+                    principal,
+                    client_id,
+                    now,
+                    limit.clamp(1, 200)
+                ],
+                |r| {
+                    let raw: String = r.get(2)?;
+                    let envelope: Value =
+                        serde_json::from_str(&raw).unwrap_or_else(|_| json!({"raw": raw}));
+                    Ok(json!({
+                        "event_id": r.get::<_, String>(0)?,
+                        "label": r.get::<_, String>(1)?,
+                        "envelope": envelope,
+                        "received_at": r.get::<_, i64>(3)?,
+                        "read_at": r.get::<_, Option<i64>>(4)?,
+                    }))
+                },
+            )
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
@@ -1055,21 +1190,19 @@ impl KnockService {
         client_id: Option<&str>,
         event_ids: &[String],
     ) -> KResult<usize> {
-        let labels = self.owned_labels(principal, client_id)?;
-        if labels.is_empty() || event_ids.is_empty() {
+        if event_ids.is_empty() {
             return Ok(0);
         }
-        let label_ph = labels.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        self.purge_expired()?;
         let id_ph = event_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
             "UPDATE knock_inbox SET read_at=? WHERE read_at IS NULL \
-             AND label IN ({label_ph}) AND event_id IN ({id_ph})"
+             AND label IN (SELECT label FROM knock_subscribers WHERE owner_principal=? \
+                  AND (owner_client_id IS NULL OR owner_client_id=?) \
+                  AND (expires_at IS NULL OR expires_at>?)) AND event_id IN ({id_ph})"
         );
-        let now = now_secs();
-        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&now];
-        for l in &labels {
-            params.push(l);
-        }
+        let now = self.now();
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&now, &principal, &client_id, &now];
         for id in event_ids {
             params.push(id);
         }
@@ -1089,16 +1222,16 @@ impl KnockService {
             .ok_or_else(|| KnockError::NotFound(format!("no subscriber {}", envelope.to)))?;
         // Dedup: first writer wins the (correlation_id, label) row and is
         // the only one that delivers. A repeat gets the prior outcome.
-        let inserted = self
-            .db
-            .conn()
-            .execute(
+        let now = self.now();
+        let inserted = self.db.conn().execute(
                 "INSERT OR IGNORE INTO knock_deliveries(correlation_id,to_label,sender,status,created_at) \
-                 VALUES(?1,?2,?3,'pending',?4)",
-                params![envelope.correlation_id, envelope.to, sender, now_secs()],
+                 SELECT ?1,?2,?3,'pending',?4 WHERE EXISTS (SELECT 1 FROM knock_subscribers \
+                   WHERE label=?2 AND registration_id=?5 AND (expires_at IS NULL OR expires_at>?4))",
+                params![envelope.correlation_id, envelope.to, sender, now,subscriber.registration_id],
             )
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
         if inserted == 0 {
+            Self::require_current(&self.db.conn(), &subscriber, self.now())?;
             let prior: Option<String> = self
                 .db
                 .conn()
@@ -1127,8 +1260,10 @@ impl KnockService {
             Err(e) => ("failed", Some(e.to_string())),
         };
         let _ = self.db.conn().execute(
-            "UPDATE knock_deliveries SET status=?3, detail=?4 WHERE correlation_id=?1 AND to_label=?2",
-            params![envelope.correlation_id, envelope.to, status, detail],
+            "UPDATE knock_deliveries SET status=?3, detail=?4 WHERE correlation_id=?1 AND to_label=?2 \
+             AND EXISTS (SELECT 1 FROM knock_subscribers WHERE label=?2 AND registration_id=?5 \
+                 AND (expires_at IS NULL OR expires_at>?6))",
+            params![envelope.correlation_id, envelope.to, status, detail,subscriber.registration_id,self.now()],
         );
         Ok(Receipt {
             correlation_id: envelope.correlation_id.clone(),
@@ -1148,17 +1283,24 @@ impl KnockService {
                 })?;
                 let secrets = self.webhook_signing_secrets(subscriber)?;
                 let body = event_body(envelope);
-                self.post_signed(&url, &secrets, &envelope.event_id(), None, &body)
-                    .await
-                    .map_err(|o| match o {
-                        PostOutcome::Gone => {
-                            KnockError::Delivery("webhook endpoint returned 410".into())
-                        }
-                        PostOutcome::Failed(m) => KnockError::Delivery(m),
-                    })
+                self.post_signed(
+                    &url,
+                    &secrets,
+                    &envelope.event_id(),
+                    None,
+                    &body,
+                    Some(subscriber),
+                )
+                .await
+                .map_err(|o| match o {
+                    PostOutcome::Gone => {
+                        KnockError::Delivery("webhook endpoint returned 410".into())
+                    }
+                    PostOutcome::Failed(m) => KnockError::Delivery(m),
+                })
             }
             BACKEND_MCP_EVENTS => {
-                let now = now_secs();
+                let now = self.now();
                 let subs: Vec<EventsSubscription> = self
                     .events_subscriptions_for(&subscriber.label)?
                     .into_iter()
@@ -1172,7 +1314,7 @@ impl KnockService {
                 }
                 let body = mcp_events_body(envelope);
                 let (delivered, last_err) = self
-                    .post_to_subscriptions(&subs, &envelope.event_id(), &body)
+                    .post_to_subscriptions(&subs, &envelope.event_id(), &body, Some(subscriber))
                     .await;
                 if delivered > 0 {
                     Ok(())
@@ -1190,14 +1332,26 @@ impl KnockService {
                 // job; INSERT OR IGNORE is belt-and-braces.
                 let body = serde_json::to_string(envelope)
                     .map_err(|e| KnockError::Delivery(e.to_string()))?;
-                self.db
+                let inserted = self
+                    .db
                     .conn()
                     .execute(
                         "INSERT OR IGNORE INTO knock_inbox(event_id,label,envelope,received_at) \
-                         VALUES(?1,?2,?3,?4)",
-                        params![envelope.event_id(), subscriber.label, body, now_secs()],
+                         SELECT ?1,?2,?3,?4 WHERE EXISTS (SELECT 1 FROM knock_subscribers \
+                          WHERE label=?2 AND registration_id=?5 AND backend='inbox' \
+                          AND (expires_at IS NULL OR expires_at>?4))",
+                        params![
+                            envelope.event_id(),
+                            subscriber.label,
+                            body,
+                            self.now(),
+                            subscriber.registration_id
+                        ],
                     )
                     .map_err(|e| KnockError::Delivery(e.to_string()))?;
+                if inserted == 0 {
+                    Self::require_current(&self.db.conn(), subscriber, self.now())?;
+                }
                 Ok(())
             }
             BACKEND_MUSE_GADGET_STUB => Err(KnockError::Delivery(
@@ -1220,8 +1374,9 @@ impl KnockService {
         subs: &[EventsSubscription],
         event_id: &str,
         body: &[u8],
+        subscriber: Option<&Subscriber>,
     ) -> (usize, Option<String>) {
-        let now = now_secs();
+        let now = self.now();
         let mut delivered = 0usize;
         let mut last_err = None;
         for sub in subs {
@@ -1241,13 +1396,20 @@ impl KnockService {
                 secrets.push(prev_secret);
             }
             match self
-                .post_signed(&sub.callback_url, &secrets, event_id, Some(&sub.id), body)
+                .post_signed(
+                    &sub.callback_url,
+                    &secrets,
+                    event_id,
+                    Some(sub),
+                    body,
+                    subscriber,
+                )
                 .await
             {
                 Ok(()) => delivered += 1,
                 Err(PostOutcome::Gone) => {
                     // 410: subscription is gone at the receiver; stop.
-                    let _ = self.delete_events_subscription(&sub.id);
+                    let _ = self.delete_events_subscription(&sub.id, subscriber);
                     last_err = Some("callback returned 410; subscription removed".into());
                 }
                 Err(PostOutcome::Failed(m)) => last_err = Some(m),
@@ -1272,7 +1434,14 @@ impl KnockService {
     ) -> KResult<usize> {
         let event = lookup_event(event_catalog(), event_name)?;
         let key = subscription_storage_key(event, filter_value);
-        let now = now_secs();
+        let subscriber = match event.ownership {
+            EventOwnership::SubscriberLabel => match self.get_subscriber(&key)? {
+                Some(s) if s.backend == BACKEND_MCP_EVENTS => Some(s),
+                _ => return Ok(0),
+            },
+            EventOwnership::ServerFilter => None,
+        };
+        let now = self.now();
         let subs: Vec<EventsSubscription> = self
             .events_subscriptions_for(&key)?
             .into_iter()
@@ -1289,7 +1458,9 @@ impl KnockService {
             "cursor": Value::Null,
         }))
         .unwrap_or_default();
-        let (delivered, last_err) = self.post_to_subscriptions(&subs, event_id, &body).await;
+        let (delivered, last_err) = self
+            .post_to_subscriptions(&subs, event_id, &body, subscriber.as_ref())
+            .await;
         if delivered == 0 {
             return Err(KnockError::Delivery(
                 last_err.unwrap_or_else(|| "no subscription accepted".into()),
@@ -1310,8 +1481,9 @@ impl KnockService {
         url: &str,
         secrets: &[Vec<u8>],
         event_id: &str,
-        subscription_id: Option<&str>,
+        subscription: Option<&EventsSubscription>,
         body: &[u8],
+        subscriber: Option<&Subscriber>,
     ) -> Result<(), PostOutcome> {
         if body.len() > MAX_EVENT_BYTES {
             return Err(PostOutcome::Failed(format!(
@@ -1342,7 +1514,16 @@ impl KnockService {
                     continue;
                 }
             };
-            let ts = now_secs();
+            // A retry, DNS resolution or another callback may outlive the
+            // registration. Never send its payload to a replacement.
+            let ts = self.now();
+            if let Some(s) = subscriber {
+                Self::require_current(&self.db.conn(), s, ts)
+                    .map_err(|e| PostOutcome::Failed(e.to_string()))?;
+            }
+            if subscription.is_some_and(|sub| sub.expires_at.is_some_and(|e| e <= ts)) {
+                return Err(PostOutcome::Failed("event subscription expired".into()));
+            }
             let signature = secrets
                 .iter()
                 .map(|secret| sign(secret, event_id, ts, body))
@@ -1355,8 +1536,8 @@ impl KnockService {
                 .header("webhook-id", event_id)
                 .header("webhook-timestamp", ts.to_string())
                 .header("webhook-signature", signature);
-            if let Some(id) = subscription_id {
-                req = req.header("x-mcp-subscription-id", id);
+            if let Some(sub) = subscription {
+                req = req.header("x-mcp-subscription-id", &sub.id);
             }
             match req.body(body.to_vec()).send().await {
                 Ok(r) if r.status().is_success() => return Ok(()),
@@ -1374,21 +1555,23 @@ impl KnockService {
     /// Secrets to sign a webhook delivery with: the stored secret, plus the
     /// previous one inside the rotation window.
     fn webhook_signing_secrets(&self, subscriber: &Subscriber) -> KResult<Vec<Vec<u8>>> {
-        let (cur, prev, prev_exp) = self.stored_webhook_secrets(&subscriber.label)?;
+        let (cur, prev, prev_exp) =
+            Self::stored_webhook_secrets(&self.db.conn(), &subscriber.label)?;
         let Some(cur) = cur else {
             return Err(KnockError::Delivery(
                 "webhook subscriber has no signing secret".into(),
             ));
         };
-        let mut out = vec![decode_secret(
-            &self.resolve_stored_secret(&subscriber.label, &cur)?,
-        )];
+        let key = signing_label(
+            &subscriber.label,
+            &subscriber.registration_id,
+            subscriber.expires_at,
+        );
+        let mut out = vec![decode_secret(&self.resolve_stored_secret(&key, &cur)?)];
         if let (Some(prev), Some(exp)) = (prev, prev_exp)
-            && exp > now_secs()
+            && exp > self.now()
         {
-            out.push(decode_secret(
-                &self.resolve_stored_secret(&subscriber.label, &prev)?,
-            ));
+            out.push(decode_secret(&self.resolve_stored_secret(&key, &prev)?));
         }
         Ok(out)
     }
@@ -1467,7 +1650,7 @@ impl KnockService {
         // caller's own mcp-events subscriber; server-filter types bind
         // to one of the values the hosting module supplied (phase 2:
         // pinned OpenBot hosts) and store under a namespaced key.
-        let label = match event.ownership {
+        let (label, registration) = match event.ownership {
             EventOwnership::SubscriberLabel => {
                 validate_label(&value)?;
                 let subscriber = self
@@ -1484,7 +1667,7 @@ impl KnockService {
                         subscriber.backend
                     ));
                 }
-                value.clone()
+                (value.clone(), Some(subscriber))
             }
             EventOwnership::ServerFilter => {
                 validate_filter_value(&value)?;
@@ -1494,12 +1677,12 @@ impl KnockService {
                         event.filter_argument
                     )));
                 }
-                subscription_storage_key(event, &value)
+                (subscription_storage_key(event, &value), None)
             }
         };
         validate_endpoint_url(&callback_url, &self.db.active_callback_ranges())?;
         let secret_bytes = decode_whsec_secret(&signing_secret)?;
-        let now = now_secs();
+        let now = self.now();
         // ttlMs: omitted = server default, null = no expiry, provided =
         // grant no more than asked (60s floor, 30d cap).
         let expires_at: Option<i64> = match params.get("ttlMs") {
@@ -1517,7 +1700,7 @@ impl KnockService {
                     .ok_or_else(|| {
                         KnockError::Invalid("ttlMs must be a positive number or null".into())
                     })?;
-                let ttl_secs = (ttl_ms + 999) / 1000;
+                let ttl_secs = ttl_ms.saturating_add(999) / 1000;
                 Some(now + ttl_secs.clamp(MIN_SUBSCRIPTION_TTL_SECS, MAX_SUBSCRIPTION_TTL_SECS))
             }
         };
@@ -1552,11 +1735,28 @@ impl KnockService {
             }
         }
 
+        // The challenge awaits a remote server. Recheck owner, backend,
+        // lifetime and generation under the same write lock as the upsert.
+        let mut conn = self.db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = self.now();
+        let mut refresh_before = expires_at;
+        if let Some(original) = registration {
+            let current = Self::subscriber_on(&tx, &label, now)?
+                .filter(|s| {
+                    s.registration_id == original.registration_id && s.backend == BACKEND_MCP_EVENTS
+                })
+                .ok_or_else(|| KnockError::NotFound(format!("registration ended for {label}")))?;
+            require_owner(&current, principal, client_id, admin)?;
+            // The label may be renewed independently. Report the earliest
+            // deadline while retaining the requested event lifetime.
+            refresh_before = expires_at.into_iter().chain(current.expires_at).min();
+        }
         // Persist (upsert on the deterministic ID). Secret replacement
         // keeps the previous secret dual-signing for the rotation window.
         let credential_ref = format!("{id}.secret");
         let prev_credential_ref = format!("{id}.prev.secret");
-        let existing = self.events_subscription(&id)?;
+        let existing = Self::events_subscription(&tx, &id)?;
         let (prev_ref, prev_expires) = match &existing {
             Some(prev) => {
                 let old_raw =
@@ -1578,9 +1778,7 @@ impl KnockService {
             None => (None, None),
         };
         self.write_stored_secret(&credential_ref, &signing_secret)?;
-        self.db
-            .conn()
-            .execute(
+        tx.execute(
                 "INSERT INTO knock_events_subscriptions(id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,prev_secret_expires_at,expires_at,created_at) \
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
                  ON CONFLICT(id) DO UPDATE SET label=excluded.label, \
@@ -1603,9 +1801,10 @@ impl KnockService {
                 ],
             )
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
+        tx.commit()?;
         Ok(json!({
             "id": id,
-            "refreshBefore": expires_at.map(iso8601_utc),
+            "refreshBefore": refresh_before.map(iso8601_utc),
             "cursor": Value::Null,
             "truncated": false,
         }))
@@ -1738,13 +1937,14 @@ impl KnockService {
             .cloned()
             .unwrap_or_else(|| json!({}));
         let id = subscription_id(principal, &callback_url, event.name, &arguments);
-        if self.events_subscription(&id)?.is_some() {
-            self.delete_events_subscription(&id)?;
+        self.purge_expired()?;
+        if Self::events_subscription(&self.db.conn(), &id)?.is_some() {
+            self.delete_events_subscription(&id, None)?;
             return Ok(json!({}));
         }
         if let Some(other) = self.events_subscription_by_label_url(&label, &callback_url)? {
             if admin {
-                self.delete_events_subscription(&other.id)?;
+                self.delete_events_subscription(&other.id, None)?;
                 return Ok(json!({}));
             }
             return Err(KnockError::Forbidden(
@@ -1754,8 +1954,7 @@ impl KnockService {
         Ok(json!({}))
     }
 
-    fn events_subscription(&self, id: &str) -> KResult<Option<EventsSubscription>> {
-        let conn = self.db.conn();
+    fn events_subscription(conn: &Connection, id: &str) -> KResult<Option<EventsSubscription>> {
         let row = conn
             .query_row(
                 "SELECT id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,prev_secret_expires_at,expires_at \
@@ -1804,20 +2003,24 @@ impl KnockService {
         Ok(out)
     }
 
-    fn delete_events_subscription(&self, id: &str) -> KResult<()> {
-        if let Some(sub) = self.events_subscription(id)? {
+    fn delete_events_subscription(&self, id: &str, subscriber: Option<&Subscriber>) -> KResult<()> {
+        let mut conn = self.db.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(s) = subscriber {
+            Self::require_current(&tx, s, self.now())?;
+        }
+        if let Some(sub) = Self::events_subscription(&tx, id)? {
             let _ = std::fs::remove_file(self.secret_store_dir.join(&sub.credential_ref));
             if let Some(prev) = &sub.prev_credential_ref {
                 let _ = std::fs::remove_file(self.secret_store_dir.join(prev));
             }
         }
-        self.db
-            .conn()
-            .execute(
-                "DELETE FROM knock_events_subscriptions WHERE id=?1",
-                params![id],
-            )
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM knock_events_subscriptions WHERE id=?1",
+            params![id],
+        )
+        .map_err(|e| KnockError::Delivery(e.to_string()))?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -2422,6 +2625,178 @@ mod tests {
     }
 
     #[test]
+    fn delayed_gone_response_cannot_delete_a_reclaimed_subscription_or_its_keys() {
+        let (svc, dir) = binding_service();
+        let claim = || {
+            svc.register_subscriber_with_ttl(
+                "owner",
+                Some("client"),
+                false,
+                "short",
+                BACKEND_MCP_EVENTS,
+                None,
+                None,
+                false,
+                Some(300),
+            )
+            .unwrap()
+            .subscriber
+        };
+        let old = claim();
+        let id = subscription_id(
+            "owner",
+            "https://example.com/hook",
+            "knock.message",
+            &json!({"label":"short"}),
+        );
+        svc.db
+            .conn()
+            .execute(
+                "UPDATE knock_subscribers SET expires_at=1 WHERE label='short'",
+                [],
+            )
+            .unwrap();
+        let current = claim();
+        let key = format!("{id}.secret");
+        let previous = format!("{id}.prev.secret");
+        svc.write_stored_secret(&key, &new_whsec()).unwrap();
+        svc.write_stored_secret(&previous, &new_whsec()).unwrap();
+        svc.db.conn().execute(
+            "INSERT INTO knock_events_subscriptions(id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,created_at)
+             VALUES(?1,'short','owner','https://example.com/hook',?2,?3,1)",
+            params![id,key,previous],
+        ).unwrap();
+        // The same principal and arguments generate the same subscription
+        // ID. A 410 from the old generation must leave both new files alone.
+        assert!(svc.delete_events_subscription(&id, Some(&old)).is_err());
+        assert!(
+            KnockService::events_subscription(&svc.db.conn(), &id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(dir.join(&key).exists() && dir.join(&previous).exists());
+        svc.delete_events_subscription(&id, Some(&current)).unwrap();
+        assert!(!dir.join(&key).exists() && !dir.join(&previous).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn temporary_registration_survives_restart_and_reclaim_is_isolated() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let time = Arc::new(AtomicI64::new(1000));
+        let (_, dir) = binding_service();
+        let open = || {
+            let db = Arc::new(Db::open(&dir.join("stoa.sqlite")).unwrap());
+            let mut svc =
+                KnockService::new(db, dir.join("secrets"), KnockSettings::default()).unwrap();
+            let time = time.clone();
+            Arc::get_mut(&mut svc).unwrap().clock = Arc::new(move || time.load(Ordering::SeqCst));
+            svc
+        };
+        let svc = open();
+        let owner = Some("client-a");
+        let other = Some("client-b");
+        let reg = svc
+            .register_subscriber_with_ttl(
+                "alice",
+                owner,
+                false,
+                "short",
+                "inbox",
+                None,
+                None,
+                false,
+                Some(30),
+            )
+            .unwrap()
+            .subscriber;
+        assert_eq!(reg.expires_at, Some(1030));
+        svc.register_subscriber("alice", owner, false, "long", "inbox", None, None, false)
+            .unwrap();
+        assert!(
+            svc.renew_subscriber("alice", other, false, "short", 60)
+                .is_err()
+        );
+        assert!(
+            svc.renew_subscriber("alice", owner, false, "short", 0)
+                .is_err()
+        );
+        time.store(1029, Ordering::SeqCst);
+        assert_eq!(
+            svc.renew_subscriber("alice", owner, false, "short", 60)
+                .unwrap(),
+            1089
+        );
+        let update = svc
+            .register_subscriber_with_ttl(
+                "alice",
+                owner,
+                false,
+                "short",
+                "inbox",
+                None,
+                None,
+                false,
+                Some(500),
+            )
+            .unwrap()
+            .subscriber;
+        assert_eq!(update.registration_id, reg.registration_id);
+        assert_eq!(update.expires_at, Some(1089));
+        let msg = Envelope {
+            to: "short".into(),
+            from: json!({"kind":"opencode-session","server":"srv1","session_id":"ses_1"}),
+            reply: None,
+            correlation_id: "same".into(),
+            message: "private".into(),
+            hop_count: 0,
+        };
+        assert_eq!(svc.send("sender", &msg).await.unwrap().status, "delivered");
+        drop(svc);
+        time.store(1088, Ordering::SeqCst);
+        let svc = open();
+        assert_eq!(
+            svc.get_subscriber("short").unwrap().unwrap().expires_at,
+            Some(1089)
+        );
+        assert_eq!(
+            svc.inbox_list("alice", owner, None, false, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        time.store(1089, Ordering::SeqCst);
+        assert!(
+            svc.renew_subscriber("alice", owner, true, "short", 10)
+                .is_err()
+        );
+        assert!(svc.send("sender", &msg).await.is_err());
+        let listed = svc.list_subscribers().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["label"], "long");
+        let replacement = svc
+            .register_subscriber("bob", other, false, "short", "inbox", None, None, false)
+            .unwrap()
+            .subscriber;
+        assert_ne!(replacement.registration_id, reg.registration_id);
+        assert!(replacement.expires_at.is_none());
+        assert!(svc.deliver(&reg, &msg).await.is_err());
+        assert!(
+            svc.inbox_list("bob", other, None, true, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(svc.send("sender", &msg).await.unwrap().status, "delivered");
+        assert_eq!(
+            svc.inbox_list("bob", other, None, false, 10).unwrap().len(),
+            1
+        );
+        drop(svc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn client_binding_isolates_same_principal_clients() {
         let (svc, dir) = binding_service();
         let p = "https://idp.example|user-1";
@@ -2574,6 +2949,43 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn temporary_webhook_reclaims_get_new_derived_secrets() {
+        let key = MasterKey::from_bytes(vec![7; 32]).unwrap();
+        let svc = derived_service(Arc::new(Db::open_memory().unwrap()), &key);
+        let claim = |principal| {
+            svc.register_subscriber_with_ttl(
+                principal,
+                None,
+                false,
+                "short",
+                "webhook",
+                Some("https://example.com/hook"),
+                None,
+                false,
+                Some(300),
+            )
+            .unwrap()
+        };
+        let first = claim("original");
+        svc.db
+            .conn()
+            .execute(
+                "UPDATE knock_subscribers SET expires_at=1 WHERE label='short'",
+                [],
+            )
+            .unwrap();
+        let second = claim("replacement");
+        assert!(
+            first.generated_secret != second.generated_secret,
+            "secret reused after expiry"
+        );
+        assert_eq!(
+            svc.webhook_signing_secrets(&second.subscriber).unwrap(),
+            vec![decode_whsec_secret(second.generated_secret.as_deref().unwrap()).unwrap()]
+        );
     }
 
     #[test]
