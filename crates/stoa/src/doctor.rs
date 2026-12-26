@@ -315,11 +315,31 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             None
         }
         Some(Ok(db)) => {
-            probes.push(result(
-                "database",
-                Status::Ok,
-                format!("{} is writable", config.db_path().display()),
-            ));
+            let path = config.db_path().display().to_string();
+            let (status, detail) = match db.connection_settings() {
+                Ok(s) => {
+                    let expected = s.journal_mode == "wal"
+                        && s.busy_timeout_ms == crate::db::BUSY_TIMEOUT_MS as i64;
+                    let status = if expected { Status::Ok } else { Status::Warn };
+                    let note = if expected {
+                        String::new()
+                    } else {
+                        format!(" (expected wal and {} ms)", crate::db::BUSY_TIMEOUT_MS)
+                    };
+                    (
+                        status,
+                        format!(
+                            "{path} is writable; journal_mode={}, busy_timeout_ms={}{note}",
+                            s.journal_mode, s.busy_timeout_ms
+                        ),
+                    )
+                }
+                Err(e) => (
+                    Status::Warn,
+                    format!("{path} is writable; settings unreadable: {e}"),
+                ),
+            };
+            probes.push(result("database", status, detail));
             Some(db)
         }
         Some(Err(e)) => {
