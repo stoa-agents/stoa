@@ -163,7 +163,9 @@ check (`cargo test -p stoa --test docs`).
   `stoa.admin` through OAuth, and only to an identity entitled to it: a local
   account that holds `stoa.admin`, or an upstream identity with the
   `stoa_admin` claim. Dynamically registered, static and machine clients are
-  refused it.
+  refused it. The token it receives starts the UI session and is discarded: it
+  is refused as a bearer at `/mcp`, so OAuth still never yields `stoa.admin`
+  for MCP calls.
   `test:admin_ui::builtin_client_signs_a_local_admin_in_through_the_authorization_flow`
   `test:admin_ui::only_the_builtin_admin_client_can_be_granted_stoa_admin`
   `test:integration::upstream_admin_signs_in_through_the_built_in_client_only_with_the_claim`

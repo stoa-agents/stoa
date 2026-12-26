@@ -1208,11 +1208,10 @@ async fn builtin_client_codes_are_single_use_and_pkce_and_redirect_bound() {
         "the admin UI gets no refresh token"
     );
     let access = body["access_token"].as_str().unwrap();
+    // The token starts the UI session only: it is not a bearer for /mcp.
     assert!(
-        h.names(access)
-            .await
-            .iter()
-            .any(|n| n.starts_with("admin."))
+        h.names(access).await.is_empty(),
+        "the admin UI token must not work as an MCP bearer"
     );
 
     // A used code is refused.

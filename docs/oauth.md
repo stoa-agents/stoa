@@ -63,7 +63,8 @@ no secret, uses PKCE and redirects only to `$STOA_BASE_URL/admin/callback`, and
 it gets no refresh token. The page's "Sign in" button runs the normal
 authorization-code flow against `/authorize`, so the sign-in methods are the
 ones the operator configured (local accounts, or the identity provider). The
-callback exchanges the code at `/token` and starts the UI session.
+callback exchanges the code at `/token` and starts the UI session; that token
+is then discarded and is refused as a bearer at `/mcp`.
 
 Only this client can be granted `stoa.admin` through OAuth, and only to an
 identity that holds it already:
