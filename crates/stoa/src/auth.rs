@@ -29,6 +29,10 @@ pub const INSTABOX_ADMIN_TOOLS: &[&str] = &["instabox.add_account", "instabox.re
 pub const SCOPE_STOA_ADMIN: &str = "stoa.admin";
 pub const SCOPE_KRINO_USE: &str = "krino.use";
 pub const SCOPE_KRINO_ADMIN: &str = "krino.admin";
+/// Agent-filed issues (`feedback.*`, feature `feedback`). Its own scope: no
+/// other scope, and no admin, implies it, and it is never granted by omission
+/// from an entitlement claim set.
+pub const SCOPE_FEEDBACK_USE: &str = "feedback.use";
 /// Krino instance-registry tools; hidden without `krino.admin`.
 pub const KRINO_ADMIN_TOOLS: &[&str] = &["krino.add_instance", "krino.remove_instance"];
 /// Agent-subscriber scope for the muse module (`muse.chat`/`muse.events`,
@@ -55,6 +59,7 @@ pub const SURFACE_SCOPES: &[&str] = &[
     SCOPE_INSTABOX_ADMIN,
     SCOPE_KRINO_USE,
     SCOPE_KRINO_ADMIN,
+    SCOPE_FEEDBACK_USE,
     SCOPE_MUSE_CHAT,
     SCOPE_APPROVALS_ANSWER,
     SCOPE_STOA_ADMIN,
@@ -91,6 +96,8 @@ pub fn tool_scope(tool: &str) -> Option<(&'static str, &'static str)> {
         Some((SCOPE_KRINO_ADMIN, "krino.admin krino.use"))
     } else if tool.starts_with("krino.") {
         Some((SCOPE_KRINO_USE, "krino.use"))
+    } else if tool.starts_with("feedback.") {
+        Some((SCOPE_FEEDBACK_USE, "feedback.use"))
     } else {
         Some((SCOPE_USE, "opencode.use"))
     }
@@ -146,6 +153,10 @@ pub const SCOPE_DOCS: &[(&str, &str)] = &[
     (
         SCOPE_KRINO_ADMIN,
         "Manage the Krino instance registry; implies krino.use.",
+    ),
+    (
+        SCOPE_FEEDBACK_USE,
+        "File an issue in the operator's configured repository (feedback.file_issue). Hidden unless the feedback module is configured.",
     ),
     (
         SCOPE_MUSE_CHAT,
@@ -237,6 +248,8 @@ pub struct Claims {
     #[serde(default)]
     pub krino_admin: Option<bool>,
     #[serde(default)]
+    pub feedback_use: Option<bool>,
+    #[serde(default)]
     pub muse_chat: Option<bool>,
     #[serde(default)]
     pub stoa_admin: Option<bool>,
@@ -293,6 +306,7 @@ impl Claims {
             (SCOPE_INSTABOX_ADMIN, self.instabox_admin),
             (SCOPE_KRINO_USE, self.krino_use),
             (SCOPE_KRINO_ADMIN, self.krino_admin),
+            (SCOPE_FEEDBACK_USE, self.feedback_use),
             (SCOPE_MUSE_CHAT, self.muse_chat),
             (SCOPE_STOA_ADMIN, self.stoa_admin),
             (SCOPE_APPROVALS_ANSWER, self.approvals_answer),

@@ -72,6 +72,22 @@ check (`cargo test -p stoa --test docs`).
   `test:knock::webhook_delivery_does_not_follow_redirects`
   `test:integration::opencode_upstream_does_not_follow_redirects`
   `test:instabox::instabox_api_does_not_follow_redirects`
+- The feedback module is off unless the operator sets both a target repository
+  and a token file, and its tool is absent from discovery until then.
+  `test:feedback::feedback_tool_is_absent_until_configured`
+- Feedback submissions that contain a secret, an e-mail address or a local user
+  path are refused before any upstream call, and the refusal names only the class.
+  `test:feedback::content_with_secret_email_or_local_path_is_refused_upstream_never_sees_it`
+  `test:lib::feedback::tests::content_rules_match_the_privacy_scan_classes`
+- Feedback submissions are rate limited per client; refused attempts count.
+  `test:feedback::rate_limit_is_enforced_per_client`
+- The feedback GitHub token is read from a file at startup and is never part of an
+  issue body, a tool result or debug output.
+  `test:feedback::valid_submission_creates_one_issue_in_the_configured_repository`
+  `test:lib::feedback::tests::debug_output_never_shows_the_token`
+- The feedback API base URL must be HTTPS, or plain HTTP on a loopback host, and
+  carries no credentials, query or fragment.
+  `test:lib::feedback::tests::repo_and_base_url_validation`
 - The admin UI is reachable only with a session that holds `stoa.admin`, and
   the session ends when the key that opened it is disabled.
   `test:admin_ui::admin_pages_refuse_without_a_session`

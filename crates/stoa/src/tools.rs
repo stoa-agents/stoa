@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 #[cfg(feature = "knock")]
 use crate::auth::SCOPE_KNOCK_ADMIN;
 use crate::auth::{
-    AuthContext, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_INSTABOX, SCOPE_INSTABOX_ADMIN,
-    SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE, SCOPE_MUSE_CHAT, SCOPE_OPENBOT,
-    SCOPE_STOA_ADMIN, SCOPE_USE,
+    AuthContext, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_FEEDBACK_USE, SCOPE_INSTABOX,
+    SCOPE_INSTABOX_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE, SCOPE_MUSE_CHAT,
+    SCOPE_OPENBOT, SCOPE_STOA_ADMIN, SCOPE_USE,
 };
 use crate::db::ServerRecord;
 use crate::opencode::{
@@ -290,6 +290,8 @@ impl StoaServer {
         tool_router.merge(Self::instabox_tool_router());
         #[cfg(feature = "krino")]
         tool_router.merge(Self::krino_tool_router());
+        #[cfg(feature = "feedback")]
+        tool_router.merge(Self::feedback_tool_router());
         #[cfg(feature = "muse")]
         tool_router.merge(Self::muse_tool_router());
         StoaServer { state, tool_router }
@@ -993,6 +995,15 @@ pub struct OpenBotOpBroadcastParams {
 fn ib_err(e: crate::instabox::IbError) -> McpError {
     let code = match e.kind() {
         "invalid_params" | "not_found" => ErrorCode::INVALID_PARAMS,
+        _ => ErrorCode::INTERNAL_ERROR,
+    };
+    McpError::new(code, e.to_string(), Some(json!({"kind": e.kind()})))
+}
+
+#[cfg(feature = "feedback")]
+fn feedback_err(e: crate::feedback::FeedbackError) -> McpError {
+    let code = match e.kind() {
+        "invalid_params" | "refused" | "rate_limited" => ErrorCode::INVALID_REQUEST,
         _ => ErrorCode::INTERNAL_ERROR,
     };
     McpError::new(code, e.to_string(), Some(json!({"kind": e.kind()})))
@@ -2070,7 +2081,10 @@ Shared test machines
 - Check a machine's state and existing activity before using it; announce what you are doing and roughly how long you need it.
 - Keep installations and test data disposable: remove what you created and leave the machine as you found it.
 - Never exchange reusable credentials through coordination messages; use the existing access mechanisms.
-- Respect provider retry windows and explicit stop instructions.";
+- Respect provider retry windows and explicit stop instructions.
+
+Feedback
+- To report a defect or gap in this service, use feedback.file_issue when it is listed.";
 
 /// Sanity cap for a guidance update: the only validation
 /// the write path performs, besides non-empty. The compiled default is
@@ -3768,6 +3782,19 @@ impl StoaServer {
     }
 }
 
+// ---------- feedback module params (feature "feedback") ----------
+#[cfg(feature = "feedback")]
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FeedbackFileIssueParams {
+    /// One of: bug, gap, feature, other
+    pub kind: String,
+    /// One line, at most 200 characters
+    pub title: String,
+    /// Markdown body, at most 8192 bytes. Do not include secrets, e-mail
+    /// addresses or local file paths: such submissions are refused.
+    pub body: String,
+}
+
 // ---------- instabox module params (feature "instabox") ----------
 #[cfg(feature = "instabox")]
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3874,6 +3901,38 @@ pub struct InstaboxAddAccountParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct InstaboxRemoveAccountParams {
     pub name: String,
+}
+
+#[cfg(feature = "feedback")]
+#[tool_router(router = feedback_tool_router)]
+impl StoaServer {
+    // ---------- feedback module (feature "feedback") ----------
+    #[tool(
+        name = "feedback.file_issue",
+        description = "Report a defect or gap in this service as an issue in the operator's repository. Refused if the text contains a secret, an e-mail address or a local file path. Visible only when the operator has configured feedback."
+    )]
+    async fn feedback_file_issue(
+        &self,
+        Parameters(p): Parameters<FeedbackFileIssueParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_FEEDBACK_USE)?;
+        let client = format!(
+            "{}|{}",
+            auth.principal(),
+            auth.client_id.as_deref().unwrap_or("")
+        );
+        let input = crate::feedback::IssueInput {
+            kind: p.kind,
+            title: p.title,
+            body: p.body,
+        };
+        match self.state.feedback.file_issue(&client, input).await {
+            Ok(v) => ok(v),
+            Err(e) => Err(feedback_err(e)),
+        }
+    }
 }
 
 #[cfg(feature = "instabox")]
@@ -4832,6 +4891,14 @@ impl ServerHandler for StoaServer {
         }
         if !auth.has(SCOPE_KRINO_ADMIN) {
             tools.retain(|t| !crate::auth::KRINO_ADMIN_TOOLS.contains(&t.name.as_ref()));
+        }
+        if !auth.has(SCOPE_FEEDBACK_USE) {
+            tools.retain(|t| !t.name.starts_with("feedback."));
+        }
+        // Feedback is absent from discovery until the operator configures it.
+        #[cfg(feature = "feedback")]
+        if !self.state.feedback.enabled() {
+            tools.retain(|t| !t.name.starts_with("feedback."));
         }
         #[cfg(feature = "openbot")]
         {
