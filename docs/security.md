@@ -43,6 +43,15 @@ check (`cargo test -p stoa --test docs`).
   `test:lib::oauth::tests::approvals_granted_only_on_explicit_request_and_entitlement`
 - Dynamic client registration accepts only allowlisted redirect URIs.
   `test:integration::oauth_facade_flow`
+- A confidential client's secret is shown once, in the registration response,
+  and only its SHA-256 hash is stored.
+  `test:integration::confidential_client_registers_and_obtains_tokens_with_its_secret`
+- The token endpoint refuses an authorization-code or refresh request from a
+  confidential client that omits its secret, presents a wrong or another
+  client's secret, or presents it through a method it did not register. A
+  refused refresh does not revoke the refresh token.
+  `test:integration::confidential_client_token_requests_without_its_secret_are_refused`
+  `test:integration::client_secret_basic_is_honored_and_secret_is_checked_on_refresh`
 - PKCE with S256 is required to authorize.
   `test:integration::pkce_s256_is_required`
 - `/mcp` refuses a request whose `Host` header is not in the allowlist

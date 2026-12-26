@@ -66,6 +66,11 @@ pub struct OAuthClient {
     pub client_id: String,
     pub client_name: Option<String>,
     pub redirect_uris: Vec<String>,
+    /// `none` for public clients, `client_secret_post` or `client_secret_basic`
+    /// for confidential ones.
+    pub token_endpoint_auth_method: String,
+    /// SHA-256 hex of the client secret; `None` for public clients.
+    pub secret_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -255,7 +260,9 @@ const BASELINE_TABLES: &str = "
            updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS oauth_clients(
            client_id TEXT PRIMARY KEY, client_name TEXT,
-           redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL);
+           redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL,
+           token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+           secret_sha256 TEXT);
          CREATE TABLE IF NOT EXISTS instabox_accounts(
            name TEXT PRIMARY KEY, api_base_url TEXT NOT NULL, credential_ref TEXT,
            enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,
@@ -600,8 +607,15 @@ impl Db {
     pub fn insert_client(&self, c: &OAuthClient) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO oauth_clients(client_id,client_name,redirect_uris,created_at) VALUES(?1,?2,?3,?4)",
-            params![c.client_id, c.client_name, serde_json::to_string(&c.redirect_uris)?, now_secs()],
+            "INSERT INTO oauth_clients(client_id,client_name,redirect_uris,created_at,token_endpoint_auth_method,secret_sha256) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                c.client_id,
+                c.client_name,
+                serde_json::to_string(&c.redirect_uris)?,
+                now_secs(),
+                c.token_endpoint_auth_method,
+                c.secret_sha256
+            ],
         )?;
         Ok(())
     }
@@ -609,7 +623,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT client_id,client_name,redirect_uris FROM oauth_clients WHERE client_id=?1",
+                "SELECT client_id,client_name,redirect_uris,token_endpoint_auth_method,secret_sha256 FROM oauth_clients WHERE client_id=?1",
                 params![client_id],
                 |r| {
                     Ok(OAuthClient {
@@ -617,6 +631,8 @@ impl Db {
                         client_name: r.get(1)?,
                         redirect_uris: serde_json::from_str(&r.get::<_, String>(2)?)
                             .unwrap_or_default(),
+                        token_endpoint_auth_method: r.get(3)?,
+                        secret_sha256: r.get(4)?,
                     })
                 },
             )
