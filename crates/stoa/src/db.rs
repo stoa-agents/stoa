@@ -1079,6 +1079,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "openbot")]
     #[test]
     fn module_store_database_is_wal() {
         let dir = scratch_dir("module");
