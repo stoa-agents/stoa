@@ -1,0 +1,118 @@
+diff --git a/peer/openbot-peer.mjs b/peer/openbot-peer.mjs
+index 0d92791..411aad7 100644
+--- a/peer/openbot-peer.mjs
++++ b/peer/openbot-peer.mjs
+@@ -86895,6 +86895,69 @@ var visibleTypes = new Set([undefined, "agentMessage", "final_answer", "agent_at
+ 
+ class Refusal extends Error {
+ }
++// LOCAL PATCH (Stoa local patch): paged main-conversation read and
++// failure classes. The unpaged conversation route returns the whole
++// snapshot in one response, which fails once it is large (about 3 MB and
++// up). The main conversation is therefore read page by page from
++// conversation-page, newest page first, and assembled oldest to newest.
++// A failed HTTP request refusal carries its status and a fixed failure
++// class, never the response body.
++const CONVERSATION_PAGE_LIMIT = 100;
++const CONVERSATION_PAGE_MAX = 500;
++function requestFailure(result) {
++  const refusal = new Refusal("request_failed");
++  refusal.httpStatus = Number.isInteger(result?.status) ? result.status : null;
++  refusal.failureClass = refusal.httpStatus === null ? "transport" : null;
++  return refusal;
++}
++function refusalAnswer(error) {
++  if (!(error instanceof Refusal))
++    return { error: "remote_failed" };
++  if (error.message !== "request_failed")
++    return { error: error.message };
++  return { error: error.message, httpStatus: error.httpStatus, failureClass: error.failureClass };
++}
++async function readConversationPaged(fetchPage) {
++  const pages = [];
++  const seen = new Set;
++  let head = null;
++  let before = null;
++  for (let count = 1; ; count++) {
++    if (count > CONVERSATION_PAGE_MAX)
++      throw new Refusal("invalid_response");
++    const page = await fetchPage(before);
++    if (!Array.isArray(page.messages) || !page.pageInfo || typeof page.pageInfo.hasOlder !== "boolean")
++      throw new Refusal("invalid_response");
++    head ??= page;
++    pages.unshift(page.messages);
++    if (!page.pageInfo.hasOlder)
++      break;
++    const cursor = page.pageInfo.olderCursor;
++    if (typeof cursor !== "string" || cursor === "" || seen.has(cursor) || page.messages.length === 0)
++      throw new Refusal("invalid_response");
++    seen.add(cursor);
++    before = cursor;
++  }
++  return { ...head, messages: pages.flat() };
++}
++function conversationPageFetcher(request, agentId) {
++  return (before) => {
++    const params = new URLSearchParams({ limit: String(CONVERSATION_PAGE_LIMIT), ...before ? { before } : {} });
++    return request("GET", TEAM_API_ROUTES.agent.conversationPage(agentId) + "?" + params, (page) => ({
++      ...tolerantConversationWithReadState({ ...page, agentId }),
++      pageInfo: page.pageInfo
++    }));
++  };
++}
++// The main conversation as one thread entry: id null means "omit
++// task_id to read it". Empty conversations are not listed.
++function threadsWithMain(tasks, mainPage) {
++  const last = mainPage.messages.at(-1);
++  if (!last)
++    return tasks;
++  return [...tasks, { id: null, title: null, state: null, updatedAt: last.createdAt ?? null, threadId: mainPage.threadId ?? null, main: true }];
++}
++// LOCAL PATCH end: paged main-conversation read.
+ function conversation5(snapshot, query) {
+   if (snapshot.agentId !== query.agentId)
+     throw new Refusal("wrong_agent");
+@@ -86956,7 +87019,7 @@ async function invoke(sdk, query, emit, signalEnd, serve) {
+   const request = async (method, path, decode, body = {}) => {
+     const result = await peer.execute({ id: randomUUID(), type: "request", method, path, body, timeoutMs: 15000 });
+     if (!result.ok || (result.status ?? 500) >= 400)
+-      throw new Refusal("request_failed");
++      throw requestFailure(result);
+     return decode(result.body);
+   };
+   try {
+@@ -87005,7 +87068,8 @@ async function callHost(sdk, request, support, query) {
+     const result = await sdk.threads(request, agentId);
+     if (result.agentId !== agentId)
+       throw new Refusal("wrong_agent");
+-    return { tasks: result.tasks.map(({ id, title, state, updatedAt, threadId }) => ({ id, title, state, updatedAt, threadId })) };
++    const tasks = result.tasks.map(({ id, title, state, updatedAt, threadId }) => ({ id, title, state, updatedAt, threadId }));
++    return { tasks: threadsWithMain(tasks, await sdk.mainPage(request, agentId)) };
+   }
+   if (query.op === "read")
+     return conversation5(await sdk.read(request, agentId, taskId), query);
+@@ -87082,7 +87146,8 @@ var sdk = {
+     channels: teamChannelsApi(request, () => has("routines-once-v1"))
+   }),
+   threads: (request, agentId) => runTeamEffect(listAgentTasks(request, agentId)),
+-  read: (request, agentId, taskId) => taskId ? runTeamEffect(readAgentTask(request, { agentId, taskId })) : request("GET", TEAM_API_ROUTES.agent.conversation(agentId), tolerantConversationWithReadState),
++  mainPage: (request, agentId) => conversationPageFetcher(request, agentId)(null),
++  read: (request, agentId, taskId) => taskId ? runTeamEffect(readAgentTask(request, { agentId, taskId })) : readConversationPaged(conversationPageFetcher(request, agentId)),
+   send: (request, { agentId, taskId, text, clientMessageId }) => taskId ? runTeamEffect(sendAgentTaskMessage(request, { agentId, taskId, text, clientMessageId })) : request("POST", TEAM_API_ROUTES.agent.messages(agentId), check2(isQueuedMessageReceipt), {
+     text,
+     clientMessageId,
+@@ -87138,7 +87203,7 @@ async function main() {
+         try {
+           reply = { result: await dispatch(command) };
+         } catch (err) {
+-          reply = { error: err instanceof Refusal ? err.message : "remote_failed" };
++          reply = refusalAnswer(err);
+         }
+         await emit({ replyTo: callId, ...reply });
+       }
+@@ -87152,4 +87217,4 @@ async function main() {
+   }
+   return { result: await invoke(sdk, query) };
+ }
+-main().catch((error) => ({ error: error instanceof Refusal ? error.message : "remote_failed" })).then((output) => process.stdout.write(JSON.stringify(output), () => process.exit(0)));
++main().catch((error) => refusalAnswer(error)).then((output) => process.stdout.write(JSON.stringify(output), () => process.exit(0)));
