@@ -61,9 +61,9 @@ secret is shown once at creation and only its SHA-256 is stored. Machine-client
 access tokens already issued remain valid until they expire.
 
 `static-keys.json`, `machine-clients.json` and `STOA_ALLOWED_CLIENT_REDIRECTS`
-(or the built-in defaults) only seed an empty registry, once per kind. After
-that the database wins: deleting every row does not re-seed, and later edits to
-the files or env are ignored. An existing install keeps its stored redirect
+(or the built-in defaults) are seed inputs. They follow the seeding rule in
+`docs/reference.md` (section Seeding): each seeds once per database, and after
+that the database wins. An existing install keeps its stored redirect
 allowlist, so a newly built-in callback is added with
 `admin.add_redirect_pattern`.
 

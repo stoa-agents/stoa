@@ -133,3 +133,58 @@ fn the_binary_exits_one_with_valid_json_on_failure_and_zero_when_healthy() {
     assert_eq!(json["ok"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Seed the database under `data` as start-up does, with the given environment.
+fn seed_db(data: &std::path::Path, env: &[(&str, &str)]) {
+    std::fs::create_dir_all(data).unwrap();
+    let cfg = stoa::config::Config::from_lookup(lookup(vars(env))).unwrap();
+    let db = stoa::db::Db::open(&cfg.db_path()).unwrap();
+    stoa::registry::seed(&db, &cfg).unwrap();
+}
+
+#[tokio::test]
+async fn doctor_passes_the_seeds_probe_while_inputs_match_stored_state() {
+    let dir = temp_dir("seeds-match");
+    let data = dir.join("data");
+    let data_str = data.to_str().unwrap().to_string();
+    let env = [
+        ("STOA_DATA_DIR", data_str.as_str()),
+        ("STOA_OPENBOT_API_URL", "https://api.example.test"),
+    ];
+    seed_db(&data, &env);
+    let report = run(lookup(vars(&env))).await;
+    let seeds = report.probes.iter().find(|p| p.id == "seeds").unwrap();
+    assert_eq!(seeds.status, Status::Ok, "{}", report.to_text());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn doctor_reports_a_seed_input_that_differs_from_stored_state() {
+    let dir = temp_dir("seeds-differ");
+    let data = dir.join("data");
+    let data_str = data.to_str().unwrap().to_string();
+    let env = [
+        ("STOA_DATA_DIR", data_str.as_str()),
+        ("STOA_OPENBOT_API_URL", "https://api.example.test"),
+    ];
+    seed_db(&data, &env);
+    // An admin unsets the seeded setting after start-up.
+    let cfg = stoa::config::Config::from_lookup(lookup(vars(&env))).unwrap();
+    let db = stoa::db::Db::open(&cfg.db_path()).unwrap();
+    stoa::registry::set_setting(&db, "openbot_api_url", None).unwrap();
+    drop(db);
+
+    let report = run(lookup(vars(&env))).await;
+    let seeds = report.probes.iter().find(|p| p.id == "seeds").unwrap();
+    assert_eq!(seeds.status, Status::Warn, "{}", report.to_text());
+    assert!(
+        seeds.detail.contains("settings: 1 missing"),
+        "{}",
+        seeds.detail
+    );
+    assert!(seeds.detail.contains("already seeded"), "{}", seeds.detail);
+    // Doctor changes nothing: the setting stays unset.
+    let db = stoa::db::Db::open(&cfg.db_path()).unwrap();
+    assert!(db.setting("openbot_api_url").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

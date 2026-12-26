@@ -665,3 +665,151 @@ async fn admin_key_cli_bootstraps_a_running_server_without_restart() {
     let (ok, _) = run_admin_cli(&dir, &["admin-key-disable", "missing"], None);
     assert!(!ok);
 }
+
+/// Config seeding every kind from env and files, with the seed files written
+/// under `dir/secrets`. Used by the seed-rule tests below.
+fn all_kinds_config(dir: &Path, api_url: &str, signal_url: &str) -> Config {
+    write_seed_files(dir);
+    let servers = json!([{"name": "box", "url": "https://servers.example.test"}]);
+    std::fs::write(dir.join("secrets/servers.json"), servers.to_string()).unwrap();
+    let accounts = json!([{"name": "acct-a", "credential_ref": "instabox-token"}]);
+    std::fs::write(dir.join("secrets/instabox.json"), accounts.to_string()).unwrap();
+    let instances = json!([{
+        "name": "inst-a",
+        "base_url": "https://krino.example.test",
+        "credential_ref": "krino-token",
+    }]);
+    std::fs::write(dir.join("secrets/krino.json"), instances.to_string()).unwrap();
+    Config {
+        allowed_client_redirects: vec!["https://app.example.test/cb".into()],
+        allowed_callback_ranges: vec!["10.20.0.0/16".into()],
+        openbot_api_url: Some(api_url.into()),
+        openbot_signal_url: Some(signal_url.into()),
+        seed_servers_file: Some(dir.join("secrets/servers.json")),
+        seed_instabox_accounts_file: Some(dir.join("secrets/instabox.json")),
+        seed_krino_instances_file: Some(dir.join("secrets/krino.json")),
+        ..config(dir)
+    }
+}
+
+/// Every seed kind follows the one rule (reference: Seeding): seeded once,
+/// a deleted row stays deleted, and a changed input never overwrites stored
+/// state. Covers all eight kinds.
+#[test]
+fn every_seed_kind_follows_one_rule() {
+    use stoa::db::Db;
+    use stoa::registry::{self, RegistryKind};
+
+    let dir = fresh_dir();
+    let cfg = all_kinds_config(
+        &dir,
+        "https://api.example.test",
+        "wss://signal.example.test/v1",
+    );
+    let db = Db::open(&cfg.db_path()).unwrap();
+    assert!(registry::seed(&db, &cfg).unwrap().is_empty());
+    assert_eq!(db.active_static_keys().unwrap().len(), 3);
+    assert_eq!(db.active_machine_clients().unwrap().len(), 1);
+    assert_eq!(db.active_redirect_patterns().unwrap().len(), 1);
+    assert_eq!(db.active_callback_ranges().len(), 1);
+    assert_eq!(
+        db.setting("openbot_api_url").as_deref(),
+        Some("https://api.example.test")
+    );
+    assert_eq!(db.list_servers().unwrap().len(), 1);
+    assert_eq!(db.list_instabox_accounts().unwrap().len(), 1);
+    assert_eq!(db.list_krino_instances().unwrap().len(), 1);
+
+    // An admin removes one row of every kind.
+    registry::delete(&db, RegistryKind::StaticKey, "agent").unwrap();
+    registry::delete(&db, RegistryKind::MachineClient, "seeded-machine").unwrap();
+    registry::delete(
+        &db,
+        RegistryKind::RedirectPattern,
+        "https://app.example.test/cb",
+    )
+    .unwrap();
+    registry::delete(&db, RegistryKind::CallbackRange, "10.20.0.0/16").unwrap();
+    registry::set_setting(&db, "openbot_api_url", None).unwrap();
+    db.remove_server("box").unwrap();
+    db.remove_instabox_account("acct-a").unwrap();
+    db.remove_krino_instance("inst-a").unwrap();
+
+    // Restart with changed inputs: nothing is re-seeded, and the changed
+    // signal URL does not overwrite the stored setting.
+    let changed = all_kinds_config(
+        &dir,
+        "https://other.example.test",
+        "wss://other.example.test/v1",
+    );
+    assert!(registry::seed(&db, &changed).unwrap().is_empty());
+    assert_eq!(db.active_static_keys().unwrap().len(), 2);
+    assert!(db.active_machine_clients().unwrap().is_empty());
+    assert!(db.active_redirect_patterns().unwrap().is_empty());
+    assert!(db.active_callback_ranges().is_empty());
+    assert!(db.setting("openbot_api_url").is_none());
+    assert_eq!(
+        db.setting("openbot_signal_url").as_deref(),
+        Some("wss://signal.example.test/v1")
+    );
+    assert!(db.list_servers().unwrap().is_empty());
+    assert!(db.list_instabox_accounts().unwrap().is_empty());
+    assert!(db.list_krino_instances().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A module toggle is not a seeded setting: it must not stop the OpenBot
+/// endpoint settings from seeding.
+#[test]
+fn module_toggles_do_not_block_the_settings_seed() {
+    use stoa::db::Db;
+    use stoa::registry;
+
+    let dir = fresh_dir();
+    let cfg = all_kinds_config(
+        &dir,
+        "https://api.example.test",
+        "wss://signal.example.test/v1",
+    );
+    let db = Db::open(&cfg.db_path()).unwrap();
+    registry::set_module_enabled(&db, "openbot", false).unwrap();
+    registry::seed(&db, &cfg).unwrap();
+    assert_eq!(
+        db.setting("openbot_api_url").as_deref(),
+        Some("https://api.example.test")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An entry that fails validation is skipped and reported; the valid entries
+/// of the same kind are still stored, and start-up does not fail.
+#[test]
+fn an_invalid_seed_entry_is_skipped_and_the_rest_are_stored() {
+    use stoa::db::Db;
+    use stoa::registry;
+
+    let dir = fresh_dir();
+    let mut cfg = all_kinds_config(
+        &dir,
+        "https://api.example.test",
+        "wss://signal.example.test/v1",
+    );
+    let servers = json!([
+        {"name": "bad", "url": "ftp://servers.example.test"},
+        {"name": "good", "url": "https://servers.example.test"},
+    ]);
+    std::fs::write(dir.join("secrets/servers.json"), servers.to_string()).unwrap();
+    cfg.allowed_callback_ranges = vec!["169.254.0.0/16".into(), "10.20.0.0/16".into()];
+    let db = Db::open(&cfg.db_path()).unwrap();
+    let skipped = registry::seed(&db, &cfg).unwrap();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    let names: Vec<String> = db
+        .list_servers()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["good"]);
+    assert_eq!(db.active_callback_ranges().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
