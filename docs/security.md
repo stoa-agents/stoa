@@ -88,6 +88,7 @@ check (`cargo test -p stoa --test docs`).
 - `stoa.admin` can be listed for a local account, but an OAuth request never
   grants it.
   `test:lib::local_auth::tests::stoa_admin_is_storable_but_never_oauth_granted`
+  `test:local_auth::local_scope_intersection_no_implicit_admin_or_approvals`
 - Every admin UI change needs a same-origin request and the session's CSRF
   token; the pages load no script or external asset and the session cookie is
   HttpOnly and SameSite=Strict.
