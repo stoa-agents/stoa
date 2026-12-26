@@ -1,6 +1,8 @@
 //! OpenBot operations policy as database state: admin tools change the
 //! grants, and the next tools/list reflects them with no restart.
 
+#![cfg(feature = "openbot")]
+
 mod common;
 use common::rand_suffix;
 
