@@ -280,9 +280,10 @@ The seed inputs are the environment variables and seed files for static keys, ma
 
 ## Database schema
 
-Schema version 1, recorded in the database (`PRAGMA user_version`). Start-up migrates an older database forward one step at a time and refuses a database written by a newer version; `stoa doctor` (probe `schema`) reports either case without changing anything.
+Schema version 2, recorded in the database (`PRAGMA user_version`). Start-up migrates an older database forward one step at a time and refuses a database written by a newer version; `stoa doctor` (probe `schema`) reports either case without changing anything.
 
 1. baseline schema
+2. confidential dynamic clients
 
 ## Default OAuth client redirects
 

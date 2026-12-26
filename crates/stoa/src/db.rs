@@ -66,6 +66,11 @@ pub struct OAuthClient {
     pub client_id: String,
     pub client_name: Option<String>,
     pub redirect_uris: Vec<String>,
+    /// `none` for public clients, `client_secret_post` or `client_secret_basic`
+    /// for confidential ones.
+    pub token_endpoint_auth_method: String,
+    /// SHA-256 hex of the client secret; `None` for public clients.
+    pub secret_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,10 +140,22 @@ struct Migration {
 /// generated reference all derive from this table. Version 1 is the
 /// baseline. Tables owned by a module without a history of its own (openbot,
 /// muse) are created when the module starts.
-const MIGRATIONS: &[Migration] = &[Migration {
-    name: "baseline schema",
-    apply: |conn| conn.execute_batch(BASELINE_TABLES).map_err(Into::into),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        name: "baseline schema",
+        apply: |conn| conn.execute_batch(BASELINE_TABLES).map_err(Into::into),
+    },
+    Migration {
+        name: "confidential dynamic clients",
+        apply: |conn| {
+            conn.execute_batch(
+                "ALTER TABLE oauth_clients ADD COLUMN token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none';
+                 ALTER TABLE oauth_clients ADD COLUMN secret_sha256 TEXT;",
+            )
+            .map_err(Into::into)
+        },
+    },
+];
 
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -600,8 +617,15 @@ impl Db {
     pub fn insert_client(&self, c: &OAuthClient) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO oauth_clients(client_id,client_name,redirect_uris,created_at) VALUES(?1,?2,?3,?4)",
-            params![c.client_id, c.client_name, serde_json::to_string(&c.redirect_uris)?, now_secs()],
+            "INSERT INTO oauth_clients(client_id,client_name,redirect_uris,created_at,token_endpoint_auth_method,secret_sha256) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                c.client_id,
+                c.client_name,
+                serde_json::to_string(&c.redirect_uris)?,
+                now_secs(),
+                c.token_endpoint_auth_method,
+                c.secret_sha256
+            ],
         )?;
         Ok(())
     }
@@ -609,7 +633,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT client_id,client_name,redirect_uris FROM oauth_clients WHERE client_id=?1",
+                "SELECT client_id,client_name,redirect_uris,token_endpoint_auth_method,secret_sha256 FROM oauth_clients WHERE client_id=?1",
                 params![client_id],
                 |r| {
                     Ok(OAuthClient {
@@ -617,6 +641,8 @@ impl Db {
                         client_name: r.get(1)?,
                         redirect_uris: serde_json::from_str(&r.get::<_, String>(2)?)
                             .unwrap_or_default(),
+                        token_endpoint_auth_method: r.get(3)?,
+                        secret_sha256: r.get(4)?,
                     })
                 },
             )

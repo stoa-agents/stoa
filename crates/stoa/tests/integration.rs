@@ -1178,6 +1178,19 @@ async fn oauth_facade_full_flow() {
     assert_eq!(resp.status().as_u16(), 401);
 }
 
+const TEST_VERIFIER: &str = "test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
+
+/// How a client authenticates at `/token` (RFC 6749 section 2.3.1).
+#[derive(Clone, Copy)]
+enum TokenAuth<'a> {
+    /// Public client: `client_id` only, PKCE proves possession.
+    Public,
+    /// `client_secret_post`: `client_id` and `client_secret` in the form.
+    Post(&'a str),
+    /// `client_secret_basic`: `Authorization: Basic`, no `client_id` in the form.
+    Basic(&'a str),
+}
+
 /// Drive one complete downstream authorize -> consent -> upstream ->
 /// callback -> token flow and return the downstream token response body.
 /// `requested_scope` is the downstream `scope` parameter ("" = omitted).
@@ -1188,7 +1201,52 @@ async fn run_full_oauth_flow(
     client_id: &str,
     requested_scope: &str,
 ) -> Value {
-    let verifier = "test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
+    match authorize_for_code(client, base, client_id, requested_scope).await {
+        Err(marker) => marker,
+        Ok(code) => {
+            let resp = exchange_code(client, base, client_id, &code, TokenAuth::Public).await;
+            assert!(resp.status().is_success(), "{}", resp.status());
+            resp.json().await.unwrap()
+        }
+    }
+}
+
+/// Token request for an authorization code, with the given client
+/// authentication. Returns the raw response so rejections can be asserted.
+async fn exchange_code(
+    client: &reqwest::Client,
+    base: &str,
+    client_id: &str,
+    code: &str,
+    auth: TokenAuth<'_>,
+) -> reqwest::Response {
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", "http://localhost:8123/callback"),
+        ("code_verifier", TEST_VERIFIER),
+    ];
+    let mut req = client.post(format!("{base}/token"));
+    match auth {
+        TokenAuth::Public => form.push(("client_id", client_id)),
+        TokenAuth::Post(secret) => {
+            form.push(("client_id", client_id));
+            form.push(("client_secret", secret));
+        }
+        TokenAuth::Basic(secret) => req = req.basic_auth(client_id, Some(secret)),
+    }
+    req.form(&form).send().await.unwrap()
+}
+
+/// Runs authorize, consent and the upstream round trip; `Ok` with the Stoa
+/// authorization code, or `Err` with a marker when no code was issued.
+async fn authorize_for_code(
+    client: &reqwest::Client,
+    base: &str,
+    client_id: &str,
+    requested_scope: &str,
+) -> Result<String, Value> {
+    let verifier = TEST_VERIFIER;
     let challenge = {
         use base64::Engine;
         use sha2::Digest;
@@ -1251,7 +1309,7 @@ async fn run_full_oauth_flow(
     if resp.status().as_u16() != 303 {
         // Grant produced no code (e.g. empty grant -> access_denied redirect
         // to the client). Return a marker body so callers can assert on it.
-        return json!({"error_redirect": callback, "status": resp.status().as_u16()});
+        return Err(json!({"error_redirect": callback, "status": resp.status().as_u16()}));
     }
     let client_redirect = resp
         .headers()
@@ -1261,30 +1319,16 @@ async fn run_full_oauth_flow(
         .unwrap()
         .to_string();
     if !client_redirect.contains("code=") {
-        return json!({"error_redirect": client_redirect});
+        return Err(json!({"error_redirect": client_redirect}));
     }
-    let code = client_redirect
+    Ok(client_redirect
         .split("code=")
         .nth(1)
         .unwrap()
         .split('&')
         .next()
         .unwrap()
-        .to_string();
-    let resp = client
-        .post(format!("{base}/token"))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
-            ("redirect_uri", "http://localhost:8123/callback"),
-            ("client_id", client_id),
-            ("code_verifier", verifier),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert!(resp.status().is_success(), "{}", resp.status());
-    resp.json().await.unwrap()
+        .to_string())
 }
 
 /// Round-2 fixture (Dot knock.send trace): the full OAuth handoff, which
@@ -2229,5 +2273,243 @@ async fn opencode_upstream_does_not_follow_redirects() {
         *hits.lock().unwrap(),
         0,
         "a redirect was followed to the target"
+    );
+}
+
+/// A server whose base URL is its bound address, so the upstream callback
+/// lands back on it, with the facade enabled against `issuer`.
+async fn spawn_oauth_facade(issuer: String) -> Harness {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let dir = std::env::temp_dir().join(format!("stoa-test-{}", rand_suffix()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let config = Config {
+        base_url: base.clone(),
+        resource_url: format!("{base}/mcp"),
+        data_dir: dir.join("data"),
+        auth_disabled: false,
+        upstream_issuer: Some(issuer),
+        upstream_client_id: Some("stoa".into()),
+        allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
+        ..Config::default()
+    };
+    let state = AppState::new(config).unwrap();
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    Harness {
+        base,
+        dir,
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+    }
+}
+
+/// Registers a client through `/register` and returns (client_id, secret).
+async fn register_client(h: &Harness, method: &str) -> (String, Option<String>) {
+    let resp = h
+        .client
+        .post(format!("{}/register", h.base))
+        .json(&json!({
+            "client_name": "cli",
+            "redirect_uris": ["http://localhost:8123/callback"],
+            "token_endpoint_auth_method": method,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201, "register {method}");
+    let body: Value = resp.json().await.unwrap();
+    let id = body["client_id"].as_str().unwrap().to_string();
+    (id, body["client_secret"].as_str().map(str::to_string))
+}
+
+#[tokio::test]
+async fn confidential_client_registers_and_obtains_tokens_with_its_secret() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade(issuer.clone()).await;
+    let resp = h
+        .client
+        .post(format!("{}/register", h.base))
+        .json(&json!({
+            "client_name": "confidential",
+            "redirect_uris": ["http://localhost:8123/callback"],
+            "token_endpoint_auth_method": "client_secret_post",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let body: Value = resp.json().await.unwrap();
+    let client_id = body["client_id"].as_str().unwrap().to_string();
+    let secret = body["client_secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("stoa_s_"), "{secret}");
+    assert_eq!(body["token_endpoint_auth_method"], "client_secret_post");
+    assert_eq!(body["client_secret_expires_at"], 0);
+
+    // Acceptance 2: only the hash is at rest, never the secret itself.
+    let mut checked = 0;
+    for entry in std::fs::read_dir(h.dir.join("data")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.to_string_lossy().contains("stoa.sqlite") {
+            let bytes = std::fs::read(&path).unwrap();
+            checked += bytes.len();
+            assert!(
+                !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "client secret found in {}",
+                path.display()
+            );
+        }
+    }
+    assert!(checked > 0);
+
+    // Acceptance 1: the secret is what obtains the tokens.
+    let code = authorize_for_code(&h.client, &h.base, &client_id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(
+        &h.client,
+        &h.base,
+        &client_id,
+        &code,
+        TokenAuth::Post(&secret),
+    )
+    .await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let tokens: Value = resp.json().await.unwrap();
+    assert!(tokens["access_token"].is_string());
+    assert!(tokens["refresh_token"].is_string());
+}
+
+#[tokio::test]
+async fn confidential_client_token_requests_without_its_secret_are_refused() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade(issuer.clone()).await;
+    let (id, secret) = register_client(&h, "client_secret_post").await;
+    let secret = secret.unwrap();
+    let (_, other_secret) = register_client(&h, "client_secret_post").await;
+    let other_secret = other_secret.unwrap();
+    // A secret of one confidential client never authenticates another.
+    assert_ne!(secret, other_secret);
+
+    // Each attempt needs a fresh code: a presented code is consumed.
+    let refused = [
+        ("no secret", TokenAuth::Public),
+        ("wrong secret", TokenAuth::Post("stoa_s_not-the-secret")),
+        ("another client's secret", TokenAuth::Post(&other_secret)),
+        // Registered as client_secret_post: a Basic secret is another method.
+        ("secret in the wrong method", TokenAuth::Basic(&secret)),
+    ];
+    for (case, auth) in refused {
+        let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+            .await
+            .expect("authorization code");
+        let resp = exchange_code(&h.client, &h.base, &id, &code, auth).await;
+        assert_eq!(resp.status().as_u16(), 401, "{case} accepted");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "invalid_client", "{case}");
+        assert!(body.get("access_token").is_none(), "{case} issued tokens");
+    }
+
+    // The right secret still works after the refused attempts.
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Post(&secret)).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+}
+
+#[tokio::test]
+async fn client_secret_basic_is_honored_and_secret_is_checked_on_refresh() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade(issuer.clone()).await;
+    let (id, secret) = register_client(&h, "client_secret_basic").await;
+    let secret = secret.unwrap();
+
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Basic("wrong")).await;
+    assert_eq!(resp.status().as_u16(), 401, "wrong Basic secret accepted");
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Basic(&secret)).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let tokens: Value = resp.json().await.unwrap();
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+
+    let refresh_with = |auth: TokenAuth<'_>| {
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ];
+        let mut req = h.client.post(format!("{}/token", h.base));
+        match auth {
+            TokenAuth::Public => form.push(("client_id", id.as_str())),
+            TokenAuth::Post(s) => {
+                form.push(("client_id", id.as_str()));
+                form.push(("client_secret", s));
+            }
+            TokenAuth::Basic(s) => req = req.basic_auth(id.as_str(), Some(s)),
+        }
+        req.form(&form).send()
+    };
+    // A refused refresh does not revoke the refresh token.
+    let resp = refresh_with(TokenAuth::Public).await.unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "refresh without secret accepted"
+    );
+    let resp = refresh_with(TokenAuth::Basic("wrong")).await.unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "refresh with wrong secret accepted"
+    );
+    let resp = refresh_with(TokenAuth::Basic(&secret)).await.unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+}
+
+#[tokio::test]
+async fn public_registration_is_unchanged_and_unknown_methods_are_refused() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let h = spawn_oauth_facade(issuer.clone()).await;
+    // No method: public client, no secret issued, PKCE-only token exchange.
+    let resp = h
+        .client
+        .post(format!("{}/register", h.base))
+        .json(&json!({"redirect_uris": ["http://localhost:8123/callback"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["token_endpoint_auth_method"], "none");
+    assert!(body.get("client_secret").is_none());
+    let id = body["client_id"].as_str().unwrap().to_string();
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Public).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    // Other methods (for example private_key_jwt) are not supported.
+    let resp = h
+        .client
+        .post(format!("{}/register", h.base))
+        .json(&json!({
+            "redirect_uris": ["http://localhost:8123/callback"],
+            "token_endpoint_auth_method": "private_key_jwt",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["error"],
+        "invalid_client_metadata"
     );
 }

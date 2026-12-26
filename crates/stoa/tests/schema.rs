@@ -56,7 +56,10 @@ async fn doctor_in(dir: &Path) -> stoa::doctor::Report {
 #[test]
 fn migrations_are_numbered_from_one_and_define_the_version() {
     let list = migration_list();
-    assert_eq!(SCHEMA_VERSION, 1, "the baseline is version 1");
+    assert_eq!(
+        SCHEMA_VERSION, 2,
+        "the baseline is version 1, then one migration"
+    );
     assert_eq!(list.len() as i64, SCHEMA_VERSION);
     for (i, (version, name)) in list.iter().enumerate() {
         assert_eq!(*version, i as i64 + 1);
@@ -95,11 +98,11 @@ fn a_fresh_database_has_the_baseline_tables_and_reopening_is_idempotent() {
     ] {
         assert!(first.contains(&table.to_string()), "{table} in {first:?}");
     }
-    assert_eq!(version_of(&path), 1);
+    assert_eq!(version_of(&path), SCHEMA_VERSION);
 
     // Opening again changes nothing.
     drop(Db::open(&path).unwrap());
-    assert_eq!(version_of(&path), 1);
+    assert_eq!(version_of(&path), SCHEMA_VERSION);
     assert_eq!(tables(&path), first);
     assert!(schema_status(&path).unwrap().unwrap().pending.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
