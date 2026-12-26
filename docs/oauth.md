@@ -16,6 +16,13 @@ talks to the IdP with one dedicated public PKCE client whose only redirect URI
 is `$STOA_BASE_URL/auth/callback`. Downstream access tokens are short-lived JWTs
 issued by Stoa; the upstream token is never forwarded.
 
+Registration is public by default: `token_endpoint_auth_method` `none`, with
+PKCE as the proof. A client that can keep a secret registers with
+`client_secret_post` or `client_secret_basic` and gets the secret once in the
+registration response. Stoa keeps only its hash, and `/token` requires that
+secret, through the method the client registered, for the authorization-code
+and refresh grants.
+
 ## Authentik setup
 
 - A dedicated application/provider (slug `stoa`): public client,
