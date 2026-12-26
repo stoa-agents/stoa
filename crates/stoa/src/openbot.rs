@@ -298,10 +298,30 @@ pub fn decode_answer(answer: &Value) -> Result<Value, OpenBotError> {
         return Err(OpenBotError::Refused(message.into()));
     }
     match error_message(code) {
-        Some(message) => Err(OpenBotError::Unavailable(message.into())),
+        Some(message) => Err(OpenBotError::Unavailable(match failure_class(answer) {
+            Some(class) if code == "request_failed" => format!("{message} Failure: {class}."),
+            _ => message.into(),
+        })),
         None => Err(OpenBotError::Unavailable(
             "Remote call failed. Check login and connectivity.".into(),
         )),
+    }
+}
+
+/// The failure class of a refused peer request: the HTTP status, or the
+/// fixed `transport` class. The peer never sends the response body, and
+/// only these two shapes are shown.
+fn failure_class(answer: &Value) -> Option<String> {
+    if let Some(status) = answer
+        .get("httpStatus")
+        .and_then(Value::as_u64)
+        .filter(|s| (400..=599).contains(s))
+    {
+        return Some(format!("HTTP {status}"));
+    }
+    match answer.get("failureClass").and_then(Value::as_str) {
+        Some("transport") => Some("transport".into()),
+        _ => None,
     }
 }
 
@@ -5678,6 +5698,35 @@ for await(const line of lines) {
             "unavailable"
         );
         assert_eq!(decode_answer(&json!({})).unwrap_err().kind(), "unavailable");
+    }
+
+    #[test]
+    fn request_failure_names_status_class_not_body() {
+        let http = decode_answer(&json!({
+            "error": "request_failed", "httpStatus": 413, "failureClass": null
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(http.contains("Failure: HTTP 413."), "{http}");
+        let transport = decode_answer(&json!({
+            "error": "request_failed", "httpStatus": null, "failureClass": "transport"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(transport.contains("Failure: transport."), "{transport}");
+        // A body, or a class outside the two known shapes, is never shown.
+        let body = decode_answer(&json!({
+            "error": "request_failed", "httpStatus": 413, "body": "SECRET-BODY"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(!body.contains("SECRET-BODY"), "{body}");
+        let other = decode_answer(&json!({
+            "error": "connect_failed", "httpStatus": 500
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(!other.contains("HTTP 500"), "{other}");
     }
 
     #[test]

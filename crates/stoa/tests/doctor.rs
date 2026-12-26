@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use stoa::doctor::{PROBES, Status, run};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("stoa-doctor-{tag}-{}", std::process::id()));
@@ -151,5 +153,184 @@ fn the_binary_exits_one_with_valid_json_on_failure_and_zero_when_healthy() {
     assert_eq!(out.status.code(), Some(0));
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["ok"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A local HTTP server answering each `(path, status, body)` route and
+/// answering 404 to any other path. Returns its base URL and every request
+/// path it saw, in order.
+async fn spawn_server(
+    routes: &'static [(&'static str, u16, &'static str)],
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(path.clone());
+                let (status, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, s, b)| (*s, *b))
+                    .unwrap_or((404, ""));
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+const DISCOVERY: &str =
+    r#"{"issuer":"https://idp.example.test","authorization_endpoint":"x","token_endpoint":"x"}"#;
+
+fn issuer_probe(report: &stoa::doctor::Report) -> stoa::doctor::ProbeResult {
+    report
+        .probes
+        .iter()
+        .find(|p| p.id == "issuer")
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn explicit_upstream_overrides_are_probed_instead_of_discovery() {
+    let dir = temp_dir("overrides-ok");
+    // Discovery is answered 404, so a probe that still ran discovery would fail.
+    let (base, seen) = spawn_server(&[("/authorize", 302, ""), ("/token", 405, "")]).await;
+    let authorize = format!("{base}/authorize");
+    let token = format!("{base}/token");
+    let report = run(lookup(vars(&[
+        ("STOA_DATA_DIR", dir.join("data").to_str().unwrap()),
+        ("STOA_UPSTREAM_ISSUER", base.as_str()),
+        ("STOA_UPSTREAM_CLIENT_ID", "stoa"),
+        ("STOA_UPSTREAM_AUTHORIZE_URL", authorize.as_str()),
+        ("STOA_UPSTREAM_TOKEN_URL", token.as_str()),
+    ])))
+    .await;
+    let issuer = issuer_probe(&report);
+    assert_eq!(issuer.status, Status::Ok, "{}", report.to_text());
+    assert_eq!(*seen.lock().unwrap(), vec!["/authorize", "/token"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_failing_override_fails_the_issuer_probe_even_when_discovery_works() {
+    let dir = temp_dir("overrides-bad");
+    let (base, seen) = spawn_server(&[
+        ("/.well-known/openid-configuration", 200, DISCOVERY),
+        ("/authorize", 200, ""),
+        // /token is not served: the configured token URL is wrong.
+    ])
+    .await;
+    let authorize = format!("{base}/authorize");
+    let token = format!("{base}/token");
+    let report = run(lookup(vars(&[
+        ("STOA_DATA_DIR", dir.join("data").to_str().unwrap()),
+        ("STOA_UPSTREAM_ISSUER", base.as_str()),
+        ("STOA_UPSTREAM_CLIENT_ID", "stoa"),
+        ("STOA_UPSTREAM_AUTHORIZE_URL", authorize.as_str()),
+        ("STOA_UPSTREAM_TOKEN_URL", token.as_str()),
+    ])))
+    .await;
+    let issuer = issuer_probe(&report);
+    assert_eq!(issuer.status, Status::Fail, "{}", report.to_text());
+    assert!(issuer.detail.contains("/token"), "{}", issuer.detail);
+    let paths = seen.lock().unwrap().clone();
+    assert!(
+        paths.iter().all(|p| !p.starts_with("/.well-known")),
+        "discovery must not be used: {paths:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn without_overrides_the_issuer_probe_still_uses_discovery() {
+    let dir = temp_dir("no-overrides");
+    let (base, seen) = spawn_server(&[("/.well-known/openid-configuration", 200, DISCOVERY)]).await;
+    let report = run(lookup(vars(&[
+        ("STOA_DATA_DIR", dir.join("data").to_str().unwrap()),
+        ("STOA_UPSTREAM_ISSUER", base.as_str()),
+        ("STOA_UPSTREAM_CLIENT_ID", "stoa"),
+    ])))
+    .await;
+    let issuer = issuer_probe(&report);
+    assert_eq!(issuer.status, Status::Ok, "{}", report.to_text());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["/.well-known/openid-configuration"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_partial_override_still_uses_discovery_and_does_not_leak_credentials() {
+    let dir = temp_dir("partial-override");
+    let (base, seen) = spawn_server(&[("/.well-known/openid-configuration", 200, DISCOVERY)]).await;
+    // Only the authorize URL is set, so the facade still runs discovery.
+    let authorize = format!("{base}/authorize?client_secret=hunter2");
+    let report = run(lookup(vars(&[
+        ("STOA_DATA_DIR", dir.join("data").to_str().unwrap()),
+        ("STOA_UPSTREAM_ISSUER", base.as_str()),
+        ("STOA_UPSTREAM_CLIENT_ID", "stoa"),
+        ("STOA_UPSTREAM_AUTHORIZE_URL", authorize.as_str()),
+    ])))
+    .await;
+    assert_eq!(
+        issuer_probe(&report).status,
+        Status::Ok,
+        "{}",
+        report.to_text()
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["/.well-known/openid-configuration"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failing_override_output_omits_credentials_and_query() {
+    let dir = temp_dir("override-redact");
+    let (base, _seen) = spawn_server(&[("/authorize", 200, "")]).await;
+    let authorize = format!("{base}/authorize");
+    let host = base.trim_start_matches("http://");
+    let token = format!("http://user:hunter2@{host}/token?client_secret=hunter2");
+    let report = run(lookup(vars(&[
+        ("STOA_DATA_DIR", dir.join("data").to_str().unwrap()),
+        ("STOA_UPSTREAM_ISSUER", base.as_str()),
+        ("STOA_UPSTREAM_CLIENT_ID", "stoa"),
+        ("STOA_UPSTREAM_AUTHORIZE_URL", authorize.as_str()),
+        ("STOA_UPSTREAM_TOKEN_URL", token.as_str()),
+    ])))
+    .await;
+    let issuer = issuer_probe(&report);
+    assert_eq!(issuer.status, Status::Fail, "{}", report.to_text());
+    assert!(issuer.detail.contains("/token"), "{}", issuer.detail);
+    assert!(
+        !report.to_text().contains("hunter2"),
+        "{}",
+        report.to_text()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

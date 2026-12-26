@@ -144,7 +144,7 @@ if [ "$QUICK" = 0 ]; then
   run "claims" "${P}rust" "$copy && bash scripts/check-security-claims.sh --self-test"
   # The debug build tree is the largest thing a run makes; the image stages need the disk (CI runners are small).
   docker volume rm "${P}target" >/dev/null 2>&1
-  run "peer" "${P}node" "$copy && bash scripts/peer-install.sh && node scripts/test-peer-turn-credentials.mjs && node scripts/test-peer-conversation-tolerance.mjs && node scripts/test-peer-endpoints.mjs && node scripts/test-peer-endpoints-transform.mjs"
+  run "peer" "${P}node" "$copy && bash scripts/peer-install.sh && node scripts/test-peer-turn-credentials.mjs && node scripts/test-peer-conversation-tolerance.mjs && node scripts/test-peer-conversation-paging.mjs && node scripts/test-peer-endpoints.mjs && node scripts/test-peer-endpoints-transform.mjs"
   run "openbot" "${P}node" "$copy && { [ -z \"\${STOA_TEST_OPENBOT_API_URL:-}\" ] || bash scripts/peer-install.sh; } && node scripts/test-openbot-optin.mjs"
   host "lint" env LINT_TOOL_IMAGE="${P}lint" bash -c 'bash scripts/lint-services.sh && bash scripts/lint-services.sh --self-test'
   host "image" bash scripts/check-image.sh "${P}image:check"
