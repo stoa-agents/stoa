@@ -893,3 +893,242 @@ async fn local_admin_session_ends_when_the_account_loses_access() {
         );
     }
 }
+
+/// Whether the scope checkbox for `scope` in the participant `id` form is checked.
+fn checkbox_checked(html: &str, id: &str, scope: &str) -> bool {
+    // Only the form inside one <details> block: the row's other buttons also
+    // carry the id, and they come before the block.
+    let form = html
+        .split("<details>")
+        .skip(1)
+        .map(|block| block.split("</form>").next().unwrap_or_default())
+        .find(|form| form.contains(&format!("name=\"id\" value=\"{id}\"")))
+        .unwrap_or_else(|| panic!("no scope form for {id}"));
+    let at = form
+        .find(&format!("name=\"scopes\" value=\"{scope}\""))
+        .unwrap_or_else(|| panic!("no checkbox for {scope}"));
+    let tag = &form[at..at + form[at..].find('>').unwrap()];
+    tag.contains(" checked")
+}
+
+impl Harness {
+    /// POST /admin/scopes with the checkboxes `scopes`.
+    async fn set_scopes_form(
+        &self,
+        b: &Browser,
+        origin: Option<&str>,
+        csrf: &str,
+        kind: &str,
+        id: &str,
+        scopes: &[&str],
+    ) -> (u16, Option<String>) {
+        let mut form: Vec<(&str, &str)> = vec![("csrf", csrf), ("kind", kind), ("id", id)];
+        form.extend(scopes.iter().map(|s| ("scopes", *s)));
+        let mut req = self
+            .client
+            .post(format!("{}/admin/scopes", self.base))
+            .header("cookie", &b.cookie)
+            .form(&form);
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        let loc = resp
+            .headers()
+            .get("location")
+            .map(|v| v.to_str().unwrap().to_string());
+        (status, loc)
+    }
+
+    async fn scopes_of(&self, id: &str) -> Vec<String> {
+        let (_, v) = self
+            .tool(ROOT, "admin.list", json!({"kind": "static_key"}))
+            .await;
+        v["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap()["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn scope_form_renders_the_current_scopes_as_checkboxes() {
+    let h = spawn().await;
+    h.tool(
+        ROOT,
+        "admin.create_static_key",
+        json!({"name": "helper", "scopes": ["opencode.use", "general.edit"]}),
+    )
+    .await;
+    let b = h.login(ROOT).await;
+    let (status, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert_eq!(status, 200);
+    assert!(checkbox_checked(&html, "helper", "general.edit"));
+    assert!(checkbox_checked(&html, "helper", "opencode.use"));
+    assert!(!checkbox_checked(&html, "helper", "knock.send"));
+    // approvals.answer is never offered as a checkbox.
+    assert!(!html.contains("value=\"approvals.answer\""));
+    // Each checkbox carries its description from the scope docs.
+    assert!(html.contains("general.edit") && html.contains("house rules"));
+}
+
+#[tokio::test]
+async fn scope_form_post_with_csrf_changes_the_scopes_and_shows_the_result() {
+    let h = spawn().await;
+    h.tool(
+        ROOT,
+        "admin.create_static_key",
+        json!({"name": "helper", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    let b = h.login(ROOT).await;
+    let csrf = h.csrf(&b).await;
+    let (status, loc) = h
+        .set_scopes_form(
+            &b,
+            Some(&h.base),
+            &csrf,
+            "static_key",
+            "helper",
+            &["opencode.use", "general.edit"],
+        )
+        .await;
+    assert_eq!(status, 303);
+    assert_eq!(loc.as_deref(), Some("/admin/registries"));
+    assert_eq!(
+        h.scopes_of("helper").await,
+        ["opencode.use", "general.edit"]
+    );
+    // The form now shows the new state, and the flash reports the save.
+    let (_, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert!(checkbox_checked(&html, "helper", "general.edit"));
+    assert!(html.contains("helper scopes saved"), "{html}");
+
+    // An invalid list is refused on the page and changes nothing.
+    h.set_scopes_form(
+        &b,
+        Some(&h.base),
+        &csrf,
+        "static_key",
+        "helper",
+        &["opencode.use", "approvals.answer"],
+    )
+    .await;
+    let (_, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert!(
+        html.contains("Refused: invalid request: approvals.answer"),
+        "{html}"
+    );
+    assert_eq!(
+        h.scopes_of("helper").await,
+        ["opencode.use", "general.edit"]
+    );
+}
+
+#[tokio::test]
+async fn scope_form_post_needs_the_csrf_token_and_a_same_origin_request() {
+    let h = spawn().await;
+    h.tool(
+        ROOT,
+        "admin.create_static_key",
+        json!({"name": "helper", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    let b = h.login(ROOT).await;
+    let csrf = h.csrf(&b).await;
+    for (origin, token, label) in [
+        (None, csrf.as_str(), "no Origin"),
+        (
+            Some("https://evil.example"),
+            csrf.as_str(),
+            "foreign Origin",
+        ),
+        (Some(h.base.as_str()), "wrong-token", "wrong csrf"),
+        (Some(h.base.as_str()), "", "empty csrf"),
+    ] {
+        let (status, _) = h
+            .set_scopes_form(&b, origin, token, "static_key", "helper", &["general.edit"])
+            .await;
+        assert_eq!(status, 403, "{label}");
+        assert_eq!(h.scopes_of("helper").await, ["opencode.use"], "{label}");
+    }
+    // Without a session the form is refused too.
+    let anon = Browser {
+        cookie: "stoa_admin_session=none".into(),
+    };
+    let (status, _) = h
+        .set_scopes_form(
+            &anon,
+            Some(&h.base),
+            &csrf,
+            "static_key",
+            "helper",
+            &["general.edit"],
+        )
+        .await;
+    assert_eq!(status, 401);
+    assert_eq!(h.scopes_of("helper").await, ["opencode.use"]);
+}
+
+#[tokio::test]
+async fn scope_form_refuses_a_session_whose_credential_lost_stoa_admin() {
+    let h = spawn().await;
+    h.tool(
+        ROOT,
+        "admin.create_static_key",
+        json!({"name": "helper", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    // A key without stoa.admin cannot sign in at all.
+    let resp = h.login_raw(AGENT, Some(&h.base)).await;
+    assert_eq!(resp.status().as_u16(), 403);
+    assert!(resp.headers().get("set-cookie").is_none());
+
+    // A second admin key signs in; ROOT then takes stoa.admin away from it.
+    let (_, v) = h
+        .tool(
+            ROOT,
+            "admin.create_static_key",
+            json!({"name": "second", "scopes": ["stoa.admin"]}),
+        )
+        .await;
+    let second = v["result"]["structuredContent"]["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b = h.login(&second).await;
+    let csrf = h.csrf(&b).await;
+    let (_, v) = h
+        .tool(
+            ROOT,
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "second", "scopes": ["opencode.use"]}),
+        )
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+
+    // The session ends on its next request, and its form changes nothing.
+    let (status, loc, _) = h.get(Some(&b), "/admin/registries").await;
+    assert_eq!(status, 303);
+    assert_eq!(loc.as_deref(), Some("/admin/login"));
+    let (status, _) = h
+        .set_scopes_form(
+            &b,
+            Some(&h.base),
+            &csrf,
+            "static_key",
+            "helper",
+            &["general.edit"],
+        )
+        .await;
+    assert_eq!(status, 401);
+    assert_eq!(h.scopes_of("helper").await, ["opencode.use"]);
+}

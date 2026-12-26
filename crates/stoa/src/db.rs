@@ -310,6 +310,11 @@ const BASELINE_TABLES: &str = "
            name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS registry_seeded(
            kind TEXT PRIMARY KEY, seeded_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS registry_scope_audit(
+           seq INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL,
+           kind TEXT NOT NULL, id TEXT NOT NULL,
+           old_scopes TEXT NOT NULL, new_scopes TEXT NOT NULL,
+           at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS knock_subscribers(
            label TEXT PRIMARY KEY, backend TEXT NOT NULL,
            owner_principal TEXT NOT NULL, endpoint_url TEXT,

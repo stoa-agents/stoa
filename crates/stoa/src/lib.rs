@@ -535,6 +535,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/admin/login/local", post(admin_ui::local_login))
         .route("/admin/logout", post(admin_ui::logout))
         .route("/admin/act", post(admin_ui::act))
+        .route("/admin/scopes", post(admin_ui::set_scopes))
         .merge(protected);
     #[cfg(feature = "knock")]
     let router = router.route("/knock", post(knock_post));

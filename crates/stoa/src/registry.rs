@@ -1082,6 +1082,81 @@ pub fn delete(db: &Db, kind: RegistryKind, id: &str) -> Result<Value, OcError> {
     }
 }
 
+/// Participants whose scope list `set_scopes` can replace after creation.
+/// Local accounts are not here: their allowed scopes are a ceiling on OAuth
+/// grants, set by the host-side CLI and checked by their own rules.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKind {
+    StaticKey,
+    MachineClient,
+}
+
+impl ScopeKind {
+    fn name(self) -> &'static str {
+        match self {
+            ScopeKind::StaticKey => "static_key",
+            ScopeKind::MachineClient => "machine_client",
+        }
+    }
+    fn registry(self) -> RegistryKind {
+        match self {
+            ScopeKind::StaticKey => RegistryKind::StaticKey,
+            ScopeKind::MachineClient => RegistryKind::MachineClient,
+        }
+    }
+}
+
+/// Replace a static key's or machine client's scopes with `scopes`, the full
+/// new list (empty means opencode.use, as at creation). The creation rules
+/// apply: `approvals.answer` is refused and its opt-in flag is cleared, and the
+/// last active credential holding `stoa.admin` cannot give it up. The change
+/// and its audit row (actor, time, old and new list) commit together.
+pub fn set_scopes(
+    db: &Db,
+    actor: &str,
+    kind: ScopeKind,
+    id: &str,
+    scopes: &[String],
+) -> Result<Value, OcError> {
+    let scopes = validate_scopes(scopes)?;
+    if !scopes.iter().any(|s| s == SCOPE_STOA_ADMIN) {
+        guard_last_admin(db, kind.registry(), id)?;
+    }
+    let (table, column) = match kind {
+        ScopeKind::StaticKey => ("static_keys", "name"),
+        ScopeKind::MachineClient => ("machine_clients", "client_id"),
+    };
+    let new_json = scopes_json(&scopes);
+    let now = now_secs();
+    let mut conn = db.conn();
+    let tx = conn.transaction().map_err(unavailable)?;
+    let old_json: String = tx
+        .query_row(
+            &format!("SELECT scopes FROM {table} WHERE {column}=?1"),
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(unavailable)?
+        .ok_or_else(|| OcError::NotFound(format!("{id} is not registered")))?;
+    // The new list never contains approvals.answer, so the opt-in is cleared.
+    tx.execute(
+        &format!(
+            "UPDATE {table} SET scopes=?1, approvals_answer=0, updated_at=?2 WHERE {column}=?3"
+        ),
+        params![new_json, now, id],
+    )
+    .map_err(unavailable)?;
+    tx.execute(
+        "INSERT INTO registry_scope_audit(actor,kind,id,old_scopes,new_scopes,at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![actor, kind.name(), id, old_json, new_json, now],
+    )
+    .map_err(unavailable)?;
+    tx.commit().map_err(unavailable)?;
+    Ok(json!({"kind": kind.name(), "id": id, "scopes": scopes}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

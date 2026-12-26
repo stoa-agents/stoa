@@ -27,6 +27,20 @@ pub struct CreateCredentialParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SetScopesParams {
+    /// static_key or machine_client.
+    pub kind: registry::ScopeKind,
+    /// Key name, or machine client_id.
+    pub id: String,
+    /// The complete new scope list; it replaces the current one, so a scope
+    /// left out is revoked. Empty means opencode.use. approvals.answer is never
+    /// grantable here.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddRedirectPatternParams {
     /// Exact https redirect URI, or a prefix ending in `/*`; loopback http
     /// may use a port wildcard such as `http://localhost:*/*`.
@@ -109,6 +123,23 @@ impl StoaServer {
     ) -> Result<CallToolResult, McpError> {
         require(&auth_of(&ctx), SCOPE_STOA_ADMIN)?;
         ok(registry::create_machine_client(&self.state.db, &p.name, &p.scopes).map_err(err)?)
+    }
+
+    #[tool(
+        name = "admin.set_scopes",
+        description = "Replace the full scope list of a static key or machine client, so a scope left out is revoked. Validated against the known surface scopes. approvals.answer is refused and its opt-in is cleared. A static key's change applies on its next request. A machine client's change applies to access tokens issued after it; tokens already issued keep their scopes until they expire. Every change is audited with the actor and time. Requires stoa.admin."
+    )]
+    async fn admin_set_scopes(
+        &self,
+        Parameters(p): Parameters<SetScopesParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_STOA_ADMIN)?;
+        ok(
+            registry::set_scopes(&self.state.db, &auth.subject, p.kind, &p.id, &p.scopes)
+                .map_err(err)?,
+        )
     }
 
     #[tool(
