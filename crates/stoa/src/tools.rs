@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 #[cfg(feature = "knock")]
 use crate::auth::SCOPE_KNOCK_ADMIN;
 use crate::auth::{
-    AuthContext, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_FEEDBACK_USE, SCOPE_INSTABOX,
-    SCOPE_INSTABOX_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE, SCOPE_MUSE_CHAT,
-    SCOPE_OPENBOT, SCOPE_STOA_ADMIN, SCOPE_USE,
+    AuthContext, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_FEEDBACK_USE, SCOPE_GENERAL_EDIT,
+    SCOPE_INSTABOX, SCOPE_INSTABOX_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE,
+    SCOPE_MUSE_CHAT, SCOPE_OPENBOT, SCOPE_STOA_ADMIN, SCOPE_USE,
 };
 use crate::db::ServerRecord;
 use crate::opencode::{
@@ -2238,7 +2238,7 @@ impl StoaServer {
     // ---------- general module (no feature gate, no module scope) ----------
     #[tool(
         name = "general.guidance",
-        description = "Return the shared coordination house rules for every participant on this surface. Optional `section`: the name of one section (a heading such as 'Assignments'), returning only that section; omit it for the full text. Call this first if you are new here: it covers identity, how to reach each kind of participant, assignment etiquette (acknowledge, estimate, check in), and the bounded-retry rule. The text is live state, updatable via general.guidance_update (whole text) or general.guidance_section_update (one section, admins); the result's structured content carries the text plus its version and last updater. Available to any authenticated participant; no module scope required."
+        description = "Return the shared coordination house rules for every participant on this surface. Optional `section`: the name of one section (a heading such as 'Assignments'), returning only that section; omit it for the full text. Call this first if you are new here: it covers identity, how to reach each kind of participant, assignment etiquette (acknowledge, estimate, check in), and the bounded-retry rule. The text is live state, updatable via general.guidance_update (whole text) or general.guidance_section_update (one section); both require the general.edit scope. The result's structured content carries the text plus its version and last updater. Available to any authenticated participant; no module scope required."
     )]
     async fn general_guidance(
         &self,
@@ -2285,14 +2285,15 @@ impl StoaServer {
 
     #[tool(
         name = "general.guidance_update",
-        description = "Replace the shared coordination house rules (general.guidance) with new text, effective immediately for every participant — no redeploy. The text is stored as a new revision; earlier revisions stay in the server-side history with who changed them and when. Available to any authenticated participant; no module scope required. Deliberately no approval step or content review: the discipline for when to update, and when to ask the owner first, is a norm stated in the guidance text itself. Keep the text free of real hosts, agents, people or organizations."
+        description = "Replace the shared coordination house rules (general.guidance) with new text, effective immediately for every participant — no redeploy. The text is stored as a new revision; earlier revisions stay in the server-side history with who changed them and when. Requires the general.edit scope; the tool is not listed for other principals. Deliberately no approval step or content review: the discipline for when to update, and when to ask the owner first, is a norm stated in the guidance text itself. Keep the text free of real hosts, agents, people or organizations."
     )]
     async fn general_guidance_update(
         &self,
         Parameters(p): Parameters<GuidanceUpdateParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        // No require(): same general.* rule as general.guidance.
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_GENERAL_EDIT)?;
         if p.text.trim().is_empty() {
             return Err(err(OcError::Invalid(
                 "guidance text must not be empty".into(),
@@ -2304,7 +2305,6 @@ impl StoaServer {
                 p.text.len()
             ))));
         }
-        let auth = auth_of(&ctx);
         let revision = self
             .state
             .db
@@ -2319,7 +2319,7 @@ impl StoaServer {
 
     #[tool(
         name = "general.guidance_section_update",
-        description = "Replace the body of one section of the shared coordination house rules (general.guidance) without resending the rest. `section` is the heading (case-insensitive); `text` is the new body under it, and the heading stays. Other sections are unchanged; the result is stored as a new revision in the same history as general.guidance_update. Requires the stoa.admin scope; the tool is not listed for other principals."
+        description = "Replace the body of one section of the shared coordination house rules (general.guidance) without resending the rest. `section` is the heading (case-insensitive); `text` is the new body under it, and the heading stays. Other sections are unchanged; the result is stored as a new revision in the same history as general.guidance_update. Requires the general.edit scope; the tool is not listed for other principals."
     )]
     async fn general_guidance_section_update(
         &self,
@@ -2327,7 +2327,7 @@ impl StoaServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let auth = auth_of(&ctx);
-        require(&auth, SCOPE_STOA_ADMIN)?;
+        require(&auth, SCOPE_GENERAL_EDIT)?;
         if p.text.trim().is_empty() {
             return Err(err(OcError::Invalid(
                 "section text must not be empty".into(),
@@ -5046,9 +5046,8 @@ impl ServerHandler for StoaServer {
         // general.* rule: tools in the general namespace (today:
         // general.guidance, general.guidance_history and
         // general.guidance_update) are visible to
-        // every authenticated participant. No filter below strips
-        // them — each filter only removes its own module's namespace,
-        // or bare opencode names.
+        // every authenticated participant, except the two guidance
+        // edit tools, which need general.edit (see below).
         if !auth.has(SCOPE_ADMIN) {
             tools.retain(|t| !crate::auth::ADMIN_TOOLS.contains(&t.name.as_ref()));
         }
@@ -5057,10 +5056,10 @@ impl ServerHandler for StoaServer {
             tools.retain(|t| t.name.contains('.'));
         }
         if !auth.has(SCOPE_STOA_ADMIN) {
-            tools.retain(|t| {
-                !t.name.starts_with("admin.")
-                    && !crate::auth::GUIDANCE_ADMIN_TOOLS.contains(&t.name.as_ref())
-            });
+            tools.retain(|t| !t.name.starts_with("admin."));
+        }
+        if !auth.has(SCOPE_GENERAL_EDIT) {
+            tools.retain(|t| !crate::auth::GUIDANCE_EDIT_TOOLS.contains(&t.name.as_ref()));
         }
         if !auth.has(SCOPE_KNOCK_SEND) {
             tools.retain(|t| !t.name.starts_with("knock."));

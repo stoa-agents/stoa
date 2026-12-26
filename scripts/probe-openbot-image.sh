@@ -21,7 +21,7 @@ trap cleanup EXIT
 key="probe-key-0123456789abcdef"
 hash="$(printf '%s' "$key" | sha256sum | cut -d' ' -f1)"
 mkdir -p "$work/secrets"
-printf '[{"name":"probe","key_sha256":"%s","scopes":["openbot","opencode.use","knock.send"]}]\n' \
+printf '[{"name":"probe","key_sha256":"%s","scopes":["openbot","opencode.use","knock.send","general.edit"]}]\n' \
   "$hash" >"$work/secrets/static-keys.json"
 # One pinned host, inspect-only operations grant. Policy files must be
 # owner-only (the loader refuses anything else), like the server's own loader.
@@ -122,8 +122,9 @@ for expected in ("openbot.list_hosts", "openbot.list_agents", "openbot.list_chan
                  "openbot.read_channel_events"):
     assert expected in names, (expected, names)
 # general.guidance requires no module scope, so it is
-# listed for every authenticated client. Same for the
-# write tool, general.guidance_update.
+# listed for every authenticated client. The write tool,
+# general.guidance_update, needs the general.edit scope, which
+# the probe key holds.
 assert "general.guidance" in names, names
 assert "general.guidance_update" in names, names
 # Policy-gated visibility: the probe host grants inspect only, so an

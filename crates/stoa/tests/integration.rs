@@ -1637,21 +1637,24 @@ async fn general_guidance_update_roundtrip_across_principals() {
     // module scopes — the general.* rule is the only thing they share.
     let h = spawn_mcp(|_, dir| {
         let keys = json!([
-            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send"]},
+            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send", "general.edit"]},
             {"name": "openbotonly", "key_sha256": sha256_hex(OPENBOTONLY), "scopes": ["openbot"]},
         ]);
         std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
     })
     .await;
 
-    // The write tool is discoverable by any authenticated participant.
-    for key in [KNOCKONLY, OPENBOTONLY] {
-        let names = tool_names(&h, key).await;
-        assert!(
-            names.iter().any(|n| n == "general.guidance_update"),
-            "{names:?}"
-        );
-    }
+    // The write tool is listed only for the participant holding general.edit.
+    let names = tool_names(&h, KNOCKONLY).await;
+    assert!(
+        names.iter().any(|n| n == "general.guidance_update"),
+        "{names:?}"
+    );
+    let names = tool_names(&h, OPENBOTONLY).await;
+    assert!(
+        !names.iter().any(|n| n == "general.guidance_update"),
+        "{names:?}"
+    );
 
     // Fresh DB: the read serves the compiled seed and reports it as
     // version 1, seeded by the system.
@@ -1716,7 +1719,7 @@ async fn general_guidance_history_lists_newest_first_and_returns_an_earlier_revi
     // tool is a general.* tool, so no module scope is needed to read it.
     let h = spawn_mcp(|_, dir| {
         let keys = json!([
-            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send"]},
+            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send", "general.edit"]},
             {"name": "openbotonly", "key_sha256": sha256_hex(OPENBOTONLY), "scopes": ["openbot"]},
         ]);
         std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
@@ -1811,11 +1814,13 @@ async fn general_guidance_history_lists_newest_first_and_returns_an_earlier_revi
 }
 
 #[tokio::test]
-async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
+async fn guidance_sections_read_by_name_and_editor_updates_one_section() {
     const ROOT_ADMIN: &str = "rootadmin-key-0123456789abcdef"; // stoa.admin
+    const EDITOR: &str = "editor-key-0123456789abcdef"; // general.edit
     let h = spawn_mcp(|_, dir| {
         let keys = json!([
             {"name": "root", "key_sha256": sha256_hex(ROOT_ADMIN), "scopes": ["stoa.admin"]},
+            {"name": "editor", "key_sha256": sha256_hex(EDITOR), "scopes": ["general.edit"]},
             {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send"]},
         ]);
         std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
@@ -1856,7 +1861,7 @@ async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
     assert_eq!(v["error"]["data"]["kind"], "invalid_params", "{v}");
     assert!(v.to_string().contains("Identity"), "{v}");
 
-    // Section updates are admin-only: hidden from other principals and refused.
+    // Section updates need general.edit: hidden from other principals and refused.
     let names = tool_names(&h, KNOCKONLY).await;
     assert!(
         !names.iter().any(|n| n == "general.guidance_section_update"),
@@ -1871,8 +1876,14 @@ async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
         .await;
     assert!(v.to_string().contains("insufficient_scope"), "{v}");
 
-    // The admin sees the tool and replaces one section, sending only that body.
+    // stoa.admin alone does not carry general.edit: the admin cannot see it.
     let names = tool_names(&h, ROOT_ADMIN).await;
+    assert!(
+        !names.iter().any(|n| n == "general.guidance_section_update"),
+        "{names:?}"
+    );
+    // The editor sees the tool and replaces one section, sending only that body.
+    let names = tool_names(&h, EDITOR).await;
     assert!(
         names.iter().any(|n| n == "general.guidance_section_update"),
         "{names:?}"
@@ -1880,7 +1891,7 @@ async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
     let new_body = "- Acknowledge within one hour.";
     let (status, v) = h
         .tool(
-            ROOT_ADMIN,
+            EDITOR,
             "general.guidance_section_update",
             json!({"section": "Assignments", "text": new_body}),
         )
@@ -1888,7 +1899,7 @@ async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
     assert_eq!(status, 200, "{v}");
     let sc = Harness::structured(&v);
     assert_eq!(sc["version"], 2, "{sc}");
-    assert_eq!(sc["updated_by"], "static|static:root", "{sc}");
+    assert_eq!(sc["updated_by"], "static|static:editor", "{sc}");
 
     // The full text now differs only in that section's body.
     let (_, v) = h.tool(KNOCKONLY, "general.guidance", json!({})).await;
@@ -1906,7 +1917,7 @@ async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
     ] {
         let (_, v) = h
             .tool(
-                ROOT_ADMIN,
+                EDITOR,
                 "general.guidance_section_update",
                 json!({"section": section, "text": text}),
             )
@@ -1915,6 +1926,147 @@ async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
     }
     let (_, v) = h.tool(KNOCKONLY, "general.guidance", json!({})).await;
     assert_eq!(Harness::structured(&v)["version"], 2, "{v}");
+}
+
+#[tokio::test]
+async fn guidance_edit_tools_need_general_edit_and_reads_do_not() {
+    const EDITOR: &str = "editor-key-0123456789abcdef"; // general.edit
+    let h = spawn_mcp(|_, dir| {
+        let keys = json!([
+            {"name": "editor", "key_sha256": sha256_hex(EDITOR), "scopes": ["general.edit"]},
+            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send"]},
+            {"name": "openbotonly", "key_sha256": sha256_hex(OPENBOTONLY), "scopes": ["openbot"]},
+        ]);
+        std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
+    })
+    .await;
+
+    // Without general.edit: neither edit tool is listed, and both are refused.
+    for key in [KNOCKONLY, OPENBOTONLY] {
+        let names = tool_names(&h, key).await;
+        for tool in ["general.guidance_update", "general.guidance_section_update"] {
+            assert!(!names.iter().any(|n| n == tool), "{names:?}");
+        }
+        let (status, v) = h
+            .tool(key, "general.guidance_update", json!({"text": "Nope."}))
+            .await;
+        assert_eq!(status, 403, "{v}");
+        assert!(v.to_string().contains("insufficient_scope"), "{v}");
+        let (status, v) = h
+            .tool(
+                key,
+                "general.guidance_section_update",
+                json!({"section": "Assignments", "text": "- Nope."}),
+            )
+            .await;
+        assert_eq!(status, 403, "{v}");
+        assert!(v.to_string().contains("insufficient_scope"), "{v}");
+    }
+
+    // The read tools are unaffected: listed and callable without the scope.
+    for key in [KNOCKONLY, OPENBOTONLY] {
+        let names = tool_names(&h, key).await;
+        for tool in ["general.guidance", "general.guidance_history"] {
+            assert!(names.iter().any(|n| n == tool), "{names:?}");
+        }
+        let (status, v) = h.tool(key, "general.guidance", json!({})).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(Harness::structured(&v)["version"], 1, "{v}");
+        let (status, v) = h.tool(key, "general.guidance_history", json!({})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+
+    // With general.edit: both edit tools are listed and work.
+    let names = tool_names(&h, EDITOR).await;
+    for tool in ["general.guidance_update", "general.guidance_section_update"] {
+        assert!(names.iter().any(|n| n == tool), "{names:?}");
+    }
+    let (status, v) = h
+        .tool(
+            EDITOR,
+            "general.guidance_section_update",
+            json!({"section": "Assignments", "text": "- Section edit by a granted participant."}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(Harness::structured(&v)["version"], 2, "{v}");
+    let (status, v) = h
+        .tool(
+            EDITOR,
+            "general.guidance_update",
+            json!({"text": "Whole-text edit by a granted participant."}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(Harness::structured(&v)["version"], 3, "{v}");
+
+    // The change is visible to a participant without the scope.
+    let (_, v) = h
+        .tool(KNOCKONLY, "general.guidance_history", json!({}))
+        .await;
+    let revisions = Harness::structured(&v)["revisions"].clone();
+    assert_eq!(revisions[0]["version"], 3, "{revisions}");
+    assert_eq!(
+        revisions[0]["updated_by"], "static|static:editor",
+        "{revisions}"
+    );
+}
+
+#[tokio::test]
+async fn general_edit_is_off_by_default_and_granted_per_participant_by_the_operator() {
+    const ROOT_ADMIN: &str = "rootadmin-key-0123456789abcdef"; // stoa.admin
+    let h = spawn_mcp(|_, dir| {
+        let keys = json!([
+            {"name": "root", "key_sha256": sha256_hex(ROOT_ADMIN), "scopes": ["stoa.admin"]},
+            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send"]},
+        ]);
+        std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
+    })
+    .await;
+
+    // Off by default: the participant cannot edit guidance.
+    let (status, v) = h
+        .tool(
+            KNOCKONLY,
+            "general.guidance_update",
+            json!({"text": "Nope."}),
+        )
+        .await;
+    assert_eq!(status, 403, "{v}");
+
+    // stoa.admin does not carry general.edit either.
+    let (status, v) = h
+        .tool(
+            ROOT_ADMIN,
+            "general.guidance_update",
+            json!({"text": "Nope."}),
+        )
+        .await;
+    assert_eq!(status, 403, "{v}");
+
+    // The operator grants it to one participant through the admin tools.
+    let (status, v) = h
+        .tool(
+            ROOT_ADMIN,
+            "admin.create_static_key",
+            json!({"name": "editor", "scopes": ["general.edit"]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let editor_key = Harness::structured(&v)["key"].as_str().unwrap().to_string();
+    let (status, v) = h
+        .tool(
+            &editor_key,
+            "general.guidance_update",
+            json!({"text": "Edited by the granted participant."}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        Harness::structured(&v)["updated_by"],
+        "static|static:editor",
+        "{v}"
+    );
 }
 
 #[tokio::test]
