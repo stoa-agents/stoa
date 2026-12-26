@@ -63,10 +63,10 @@ For a participant that cannot accept an inbound connection or a push (no reachab
   "poll": { "interval_secs": 30, "max_backoff_secs": 300 } }
 ```
 
-- `interval_secs` (default 30, at least 1) is the wait while knocks keep arriving. A poll that finds knocks, or a full batch, resets to it.
+- `interval_secs` (default 30, at least 1) is the wait while knocks keep arriving. A poll that finds new knocks resets to it.
 - `max_backoff_secs` (default 300, at least `interval_secs`) caps the wait. Each empty or failed poll doubles the wait up to this cap, so a knock that arrives after a long idle can take up to `max_backoff_secs` to be picked up.
 - Acknowledgement happens after the spool write. A crash in between redelivers the knock on the next poll, and the spool recognises it, so it is not spooled twice. A knock whose ack keeps failing stays unread on the server and is offered again.
-- The label is claimed with backend `inbox` (`knockd login`, `claim`, or `inbox add` do this), not `mcp-events`. Switching an existing webhook label to polling leaves its old subscription in place on the server; remove it there before relying on polling alone.
+- The label is claimed with backend `inbox` (`knockd login`, `claim`, or `inbox add` do this), not `mcp-events`. Editing `poll` into the config of an existing webhook label is not enough: run `knockd claim` so the server stores its knocks for `knock.inbox`, otherwise nothing is left to poll. The old events subscription stays on the server (unused once the label is claimed as `inbox`); remove it there if you want it gone.
 - Settings are read on each poll, so a config reload applies to the next one. A polled knock has no webhook signature; the authenticated MCP call is its edge, and the `on_knock.members` check still applies to `from.label`.
 
 `knockd status` shows the delivery mode of each inbox, and `knockd doctor` skips polling inboxes because there is no callback to probe.

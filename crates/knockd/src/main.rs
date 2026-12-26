@@ -1555,7 +1555,7 @@ fn next_wait(current: u64, p: &Poll, productive: bool) -> u64 {
 /// One poll of an inbox: list its unread knocks, spool each one, then
 /// acknowledge the ids. A crash between spooling and acknowledging
 /// redelivers the knock next time, and `spool` recognises it, so it is never
-/// spooled twice. Returns (newly spooled, batch was full).
+/// spooled twice. Returns (newly spooled, poll again at once).
 fn poll_once(home: &Path, cfg: &Config, ib: &Inbox) -> R<(usize, bool)> {
     ensure_dirs(&ib.spool)?;
     let listed = call_tool(
@@ -1569,9 +1569,18 @@ fn poll_once(home: &Path, cfg: &Config, ib: &Inbox) -> R<(usize, bool)> {
     let mut handled = Vec::with_capacity(messages.len());
     let mut fresh = 0;
     for m in &messages {
-        let id = m["event_id"]
-            .as_str()
-            .ok_or("knock.inbox message without event_id")?;
+        // A malformed row is skipped (and left unread) so it cannot block
+        // the knocks behind it.
+        let Some(id) = m["event_id"].as_str().filter(|i| !safe_name(i).is_empty()) else {
+            log(
+                home,
+                &format!(
+                    "poll {}: skipped a knock without a usable event_id",
+                    ib.label
+                ),
+            );
+            continue;
+        };
         // The same shape a webhook delivery has, so `wait`, `launch` and
         // `members` treat both the same.
         let body = json!({
@@ -1594,7 +1603,9 @@ fn poll_once(home: &Path, cfg: &Config, ib: &Inbox) -> R<(usize, bool)> {
             json!({"label": ib.label, "ack": handled, "limit": 1}),
         )?;
     }
-    Ok((fresh, messages.len() as i64 >= POLL_BATCH))
+    // Poll again at once only after a full batch that held something new, so
+    // a server that keeps offering the same rows cannot cause a tight loop.
+    Ok((fresh, fresh > 0 && messages.len() as i64 >= POLL_BATCH))
 }
 
 /// The poll loop of one label, run by `serve` for the life of the process.
@@ -1613,11 +1624,11 @@ fn poll_loop(home: PathBuf, shared: SharedRoutes, label: String) {
         };
         let (productive, more) =
             match load_config(&home).and_then(|cfg| poll_once(&home, &cfg, &ib)) {
-                Ok((fresh, full)) => {
+                Ok((fresh, more)) => {
                     if fresh > 0 {
                         log(&home, &format!("polled {label}: {fresh} new knock(s)"));
                     }
-                    (fresh > 0 || full, full)
+                    (fresh > 0, more)
                 }
                 Err(e) => {
                     log(&home, &format!("poll {label} failed: {e}"));
