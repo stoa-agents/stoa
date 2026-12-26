@@ -5,8 +5,11 @@
 //!
 //! Sign-in exchanges a credential that holds `stoa.admin` for a short-lived
 //! in-memory session cookie. The credential is never stored or rendered.
-//! Credentials are an admin key, an access token (pasted), or a local account
-//! holding `stoa.admin` (username and password, when local sign-in is
+//! The main path is the built-in admin client: a PKCE authorization-code flow
+//! against Stoa's own `/authorize` (`oauth_start`), completed at
+//! `/admin/callback` (`oauth_callback`) by exchanging the code at `/token`.
+//! Credentials can also be an admin key, an access token (pasted), or a local
+//! account holding `stoa.admin` (username and password, when local sign-in is
 //! enabled). Mutating requests need the session, a same-origin
 //! `Origin`/`Referer`, and the session's CSRF token.
 
@@ -16,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Form,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
@@ -25,14 +28,21 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::{AuthContext, SCOPE_STOA_ADMIN};
 use crate::local_auth::{PeerAddr, check_origin, check_transport, client_ip_key};
-use crate::oauth::{LocalSignInError, verify_local_sign_in};
+use crate::oauth::{ADMIN_UI_CLIENT_ID, LocalSignInError, TokenForm, verify_local_sign_in};
 use crate::opencode::OcError;
 use crate::registry::{self, RegistryKind};
-use crate::util::{ct_eq, html_escape as esc, iso8601_utc, now_secs, random_token, sha256_hex};
+use crate::util::{
+    ct_eq, html_escape as esc, iso8601_utc, now_secs, random_token, sha256_b64url, sha256_hex,
+};
 
 const COOKIE: &str = "stoa_admin_session";
 const SESSION_SECS: i64 = 3600;
 const MAX_SESSIONS: usize = 64;
+/// The browser's flow cookie, which ties a built-in sign-in to the browser
+/// that started it. Its lifetime bounds how long a sign-in can take.
+const FLOW_COOKIE: &str = "stoa_admin_flow";
+const FLOW_SECS: i64 = 600;
+const MAX_FLOWS: usize = 64;
 
 /// How a session is re-validated on every request, so disabling the
 /// credential that signed in ends the session.
@@ -56,8 +66,19 @@ struct Session {
     flash: Option<String>,
 }
 
+/// A built-in sign-in in progress. Keyed by the hash of its `state`; it is
+/// single-use and bound to the browser by the hash of the flow cookie.
+struct Flow {
+    cookie: String,
+    verifier: String,
+    expires: i64,
+}
+
 #[derive(Default)]
-pub struct AdminSessions(Mutex<HashMap<String, Session>>);
+pub struct AdminSessions {
+    sessions: Mutex<HashMap<String, Session>>,
+    flows: Mutex<HashMap<String, Flow>>,
+}
 
 struct Active {
     csrf: String,
@@ -101,12 +122,38 @@ fn text_error(status: StatusCode, msg: &str) -> Response {
     )
 }
 
-fn cookie_id(headers: &HeaderMap) -> Option<String> {
+fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';')
         .filter_map(|p| p.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
+}
+
+fn cookie_id(headers: &HeaderMap) -> Option<String> {
+    cookie_named(headers, COOKIE)
+}
+
+impl AdminSessions {
+    fn insert_flow(&self, flow_state: &str, flow: Flow) {
+        let mut map = self.flows.lock().unwrap();
+        let now = now_secs();
+        map.retain(|_, f| f.expires > now);
+        if map.len() >= MAX_FLOWS
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, f)| f.expires)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(sha256_hex(flow_state), flow);
+    }
+
+    /// Remove and return the flow for a `state`: one attempt per flow.
+    fn take_flow(&self, flow_state: &str) -> Option<Flow> {
+        self.flows.lock().unwrap().remove(&sha256_hex(flow_state))
+    }
 }
 
 impl AppState {
@@ -121,7 +168,7 @@ impl AppState {
             return Err(Denied::SignIn);
         };
         let key = sha256_hex(&id);
-        let mut map = self.admin_sessions.0.lock().unwrap();
+        let mut map = self.admin_sessions.sessions.lock().unwrap();
         let now = now_secs();
         let valid = match map.get(&key) {
             Some(s) if s.expires > now && s.ctx.has(SCOPE_STOA_ADMIN) => match &s.recheck {
@@ -163,7 +210,7 @@ impl AppState {
         if let Some(id) = cookie_id(headers)
             && let Some(s) = self
                 .admin_sessions
-                .0
+                .sessions
                 .lock()
                 .unwrap()
                 .get_mut(&sha256_hex(&id))
@@ -462,7 +509,15 @@ fn registries_body(state: &AppState, csrf: &str) -> String {
     b
 }
 
-fn login_page(msg: Option<&str>, local: bool) -> String {
+fn login_page(msg: Option<&str>, local: bool, built_in: bool) -> String {
+    let built_in_form = if built_in {
+        "<h3>Stoa sign-in</h3><p>Sign in through this server's own authorization: the local accounts \
+         and identity provider it is configured with. The admin page gets a session from the same \
+         authorization code flow as any client.</p>\
+         <form method=\"get\" action=\"/admin/oauth/start\"><button>Sign in with Stoa</button></form>"
+    } else {
+        ""
+    };
     let local_form = if local {
         "<h3>Local account</h3><p>Sign in with a local account that holds <code>stoa.admin</code>.</p>\
          <form method=\"post\" action=\"/admin/login/local\"><p><label>Username <input type=\"text\" name=\"username\" \
@@ -476,7 +531,7 @@ fn login_page(msg: Option<&str>, local: bool) -> String {
         None,
         "Sign in",
         &format!(
-            "{}{local_form}<p>Paste a credential that holds <code>stoa.admin</code>: an admin key or an access token. \
+            "{}{built_in_form}{local_form}<p>Paste a credential that holds <code>stoa.admin</code>: an admin key or an access token. \
              It is exchanged for a session and not stored. A session from a pasted access token lasts at most an hour \
              and is not re-checked against revocation.</p>\
              <form method=\"post\" action=\"/admin/login\"><input type=\"password\" name=\"credential\" \
@@ -556,7 +611,11 @@ pub async fn login_form(
     }
     page_response(
         StatusCode::OK,
-        login_page(None, state.config.local_auth_enabled),
+        login_page(
+            None,
+            state.config.local_auth_enabled,
+            state.config.facade_enabled(),
+        ),
     )
 }
 
@@ -593,7 +652,11 @@ pub async fn login(
     let Some(ctx) = crate::authenticate(&state, credential).await else {
         return page_response(
             StatusCode::UNAUTHORIZED,
-            login_page(Some("invalid credential"), state.config.local_auth_enabled),
+            login_page(
+                Some("invalid credential"),
+                state.config.local_auth_enabled,
+                state.config.facade_enabled(),
+            ),
         );
     };
     if !ctx.has(SCOPE_STOA_ADMIN) {
@@ -602,6 +665,7 @@ pub async fn login(
             login_page(
                 Some("this credential does not hold stoa.admin"),
                 state.config.local_auth_enabled,
+                state.config.facade_enabled(),
             ),
         );
     }
@@ -648,7 +712,11 @@ pub async fn local_login(
             Err(LocalSignInError::Invalid) => {
                 return page_response(
                     StatusCode::UNAUTHORIZED,
-                    login_page(Some("invalid username or password"), true),
+                    login_page(
+                        Some("invalid username or password"),
+                        true,
+                        state.config.facade_enabled(),
+                    ),
                 );
             }
             Err(LocalSignInError::Server) => {
@@ -658,7 +726,11 @@ pub async fn local_login(
     if !account.allowed_scopes.iter().any(|s| s == SCOPE_STOA_ADMIN) {
         return page_response(
             StatusCode::FORBIDDEN,
-            login_page(Some("this account does not hold stoa.admin"), true),
+            login_page(
+                Some("this account does not hold stoa.admin"),
+                true,
+                state.config.facade_enabled(),
+            ),
         );
     }
     let ctx = AuthContext {
@@ -685,7 +757,7 @@ fn start_session(
     let id = random_token(32);
     let csrf = random_token(24);
     {
-        let mut map = state.admin_sessions.0.lock().unwrap();
+        let mut map = state.admin_sessions.sessions.lock().unwrap();
         let now = now_secs();
         map.retain(|_, s| s.expires > now);
         if map.len() >= MAX_SESSIONS
@@ -724,6 +796,196 @@ fn start_session(
 }
 
 #[derive(Deserialize)]
+pub struct AdminCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// Start the built-in sign-in: an authorization-code + PKCE request to Stoa's
+/// own `/authorize` for the built-in admin client, which offers whatever
+/// sign-in methods the operator configured. The state and the verifier stay
+/// on the server; the browser gets only the flow cookie.
+pub async fn oauth_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    PeerAddr(peer): PeerAddr,
+) -> Response {
+    if state.config.auth_disabled {
+        return text_error(StatusCode::NOT_FOUND, "the admin UI needs authentication");
+    }
+    if let Some(r) = guard(&state, &headers, peer, false) {
+        return r;
+    }
+    if !state.config.facade_enabled() {
+        return text_error(
+            StatusCode::NOT_FOUND,
+            "sign-in through Stoa needs local sign-in or an identity provider on this server",
+        );
+    }
+    let verifier = random_token(48);
+    let flow_state = random_token(32);
+    let cookie = random_token(32);
+    state.admin_sessions.insert_flow(
+        &flow_state,
+        Flow {
+            cookie: sha256_hex(&cookie),
+            verifier: verifier.clone(),
+            expires: now_secs() + FLOW_SECS,
+        },
+    );
+    let base = &state.config.base_url;
+    let query = [
+        ("response_type", "code".to_string()),
+        ("client_id", ADMIN_UI_CLIENT_ID.to_string()),
+        ("redirect_uri", format!("{base}/admin/callback")),
+        ("state", flow_state),
+        ("code_challenge", sha256_b64url(&verifier)),
+        ("code_challenge_method", "S256".to_string()),
+        ("scope", SCOPE_STOA_ADMIN.to_string()),
+    ]
+    .iter()
+    .map(|(k, v)| format!("{k}={}", crate::oauth::urlencoding(v)))
+    .collect::<Vec<_>>()
+    .join("&");
+    let mut resp = Redirect::to(&format!("{base}/authorize?{query}")).into_response();
+    let secure = check_transport(&state.config, &headers, peer).is_ok_and(|s| s == "https");
+    set_cookie(
+        &mut resp,
+        &format!(
+            "{FLOW_COOKIE}={cookie}; HttpOnly; SameSite=Lax; Path=/admin; Max-Age={FLOW_SECS}{}",
+            if secure { "; Secure" } else { "" }
+        ),
+    );
+    no_store(&mut resp);
+    resp
+}
+
+/// Complete the built-in sign-in. The `state` is single-use and must belong
+/// to this browser's flow cookie; the code is exchanged at `/token` (in
+/// process, through the same handler) and must yield a session token for the
+/// built-in client that holds `stoa.admin`.
+pub async fn oauth_callback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    PeerAddr(peer): PeerAddr,
+    Query(q): Query<AdminCallbackQuery>,
+) -> Response {
+    if state.config.auth_disabled {
+        return text_error(StatusCode::NOT_FOUND, "the admin UI needs authentication");
+    }
+    if let Some(r) = guard(&state, &headers, peer, false) {
+        return r;
+    }
+    let local = state.config.local_auth_enabled;
+    let built_in = state.config.facade_enabled();
+    // Taken whether or not it matches: a flow is one attempt.
+    let flow = q
+        .state
+        .as_deref()
+        .and_then(|s| state.admin_sessions.take_flow(s));
+    let bound = flow.as_ref().is_some_and(|f| {
+        f.expires > now_secs()
+            && cookie_named(&headers, FLOW_COOKIE)
+                .is_some_and(|c| ct_eq(&sha256_hex(&c), &f.cookie))
+    });
+    let Some(flow) = flow.filter(|_| bound) else {
+        return page_response(
+            StatusCode::BAD_REQUEST,
+            login_page(
+                Some("sign-in could not be completed: start again from this browser"),
+                local,
+                built_in,
+            ),
+        );
+    };
+    let code = match (q.error.as_deref(), q.code) {
+        (None, Some(code)) => code,
+        _ => {
+            return page_response(
+                StatusCode::FORBIDDEN,
+                login_page(
+                    Some("sign-in was not granted: the account must hold stoa.admin"),
+                    local,
+                    built_in,
+                ),
+            );
+        }
+    };
+    let form = TokenForm {
+        grant_type: "authorization_code".into(),
+        code: Some(code),
+        redirect_uri: Some(format!("{}/admin/callback", state.config.base_url)),
+        client_id: Some(ADMIN_UI_CLIENT_ID.into()),
+        client_secret: None,
+        code_verifier: Some(flow.verifier),
+        refresh_token: None,
+        scope: None,
+        resource: None,
+    };
+    let token = crate::oauth::token(State(state.clone()), HeaderMap::new(), Form(form)).await;
+    let access = if token.status() == StatusCode::OK {
+        axum::body::to_bytes(token.into_body(), 16 * 1024)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["access_token"].as_str().map(String::from))
+    } else {
+        None
+    };
+    let validated = access.and_then(|t| {
+        crate::auth::validate_downstream_token_full(&state.signing_key, &state.config, &t).ok()
+    });
+    let Some(validated) = validated else {
+        return page_response(
+            StatusCode::UNAUTHORIZED,
+            login_page(Some("sign-in failed: start again"), local, built_in),
+        );
+    };
+    if !validated.ctx.has(SCOPE_STOA_ADMIN)
+        || validated.ctx.client_id.as_deref() != Some(ADMIN_UI_CLIENT_ID)
+    {
+        return page_response(
+            StatusCode::FORBIDDEN,
+            login_page(
+                Some("this account does not hold stoa.admin"),
+                local,
+                built_in,
+            ),
+        );
+    }
+    // A local account is re-checked on every request; an upstream identity
+    // has no local record to re-check (see docs/security.md).
+    let recheck = match validated.local {
+        Some((username, version)) => Recheck::Local { username, version },
+        None => Recheck::None,
+    };
+    let mut resp = start_session(&state, &headers, peer, validated.ctx, recheck);
+    let secure = check_transport(&state.config, &headers, peer).is_ok_and(|s| s == "https");
+    set_cookie(
+        &mut resp,
+        &format!(
+            "{FLOW_COOKIE}=; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=0{}",
+            if secure { "; Secure" } else { "" }
+        ),
+    );
+    resp
+}
+
+fn set_cookie(resp: &mut Response, value: &str) {
+    if let Ok(v) = header::HeaderValue::from_str(value) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+
+fn no_store(resp: &mut Response) {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+}
+
+#[derive(Deserialize)]
 pub struct LogoutForm {
     csrf: String,
 }
@@ -747,7 +1009,7 @@ pub async fn logout(
     if let Some(id) = cookie_id(&headers) {
         state
             .admin_sessions
-            .0
+            .sessions
             .lock()
             .unwrap()
             .remove(&sha256_hex(&id));
