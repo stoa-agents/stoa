@@ -22,3 +22,4 @@ trap 'docker rm -f "$cid" >/dev/null 2>&1' EXIT
 size="$(docker export "$cid" | wc -c | tr -d ' ')"
 echo "check-image: $size bytes, budget $MAX_IMAGE_BYTES"
 [ "$size" -le "$MAX_IMAGE_BYTES" ] || { echo "check-image: image exceeds its size budget" >&2; exit 1; }
+bash scripts/probe-openbot-image.sh "$tag" --conversation-only
