@@ -2624,6 +2624,62 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn delayed_gone_response_cannot_delete_a_reclaimed_subscription_or_its_keys() {
+        let (svc, dir) = binding_service();
+        let claim = || {
+            svc.register_subscriber_with_ttl(
+                "owner",
+                Some("client"),
+                false,
+                "short",
+                BACKEND_MCP_EVENTS,
+                None,
+                None,
+                false,
+                Some(300),
+            )
+            .unwrap()
+            .subscriber
+        };
+        let old = claim();
+        let id = subscription_id(
+            "owner",
+            "https://example.com/hook",
+            "knock.message",
+            &json!({"label":"short"}),
+        );
+        svc.db
+            .conn()
+            .execute(
+                "UPDATE knock_subscribers SET expires_at=1 WHERE label='short'",
+                [],
+            )
+            .unwrap();
+        let current = claim();
+        let key = format!("{id}.secret");
+        let previous = format!("{id}.prev.secret");
+        svc.write_stored_secret(&key, &new_whsec()).unwrap();
+        svc.write_stored_secret(&previous, &new_whsec()).unwrap();
+        svc.db.conn().execute(
+            "INSERT INTO knock_events_subscriptions(id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,created_at)
+             VALUES(?1,'short','owner','https://example.com/hook',?2,?3,1)",
+            params![id,key,previous],
+        ).unwrap();
+        // The same principal and arguments generate the same subscription
+        // ID. A 410 from the old generation must leave both new files alone.
+        assert!(svc.delete_events_subscription(&id, Some(&old)).is_err());
+        assert!(
+            KnockService::events_subscription(&svc.db.conn(), &id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(dir.join(&key).exists() && dir.join(&previous).exists());
+        svc.delete_events_subscription(&id, Some(&current)).unwrap();
+        assert!(!dir.join(&key).exists() && !dir.join(&previous).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn temporary_registration_survives_restart_and_reclaim_is_isolated() {
         use std::sync::atomic::{AtomicI64, Ordering};

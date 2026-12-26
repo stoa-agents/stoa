@@ -350,6 +350,12 @@ async fn event_subscriptions_cannot_extend_or_follow_an_expired_label() {
         stoa::util::iso8601_utc(reg["expires_at"].as_i64().unwrap()),
         "{v}"
     );
+    params["ttlMs"] = json!(i64::MAX);
+    let (_, capped) = h.rpc(ALICE, "events/subscribe", params.clone()).await;
+    assert_eq!(
+        capped["result"]["refreshBefore"],
+        v["result"]["refreshBefore"]
+    );
     let db = rusqlite::Connection::open(h.dir.join("data/stoa.sqlite")).unwrap();
     // Move the persisted deadline into the past without a wall-clock sleep.
     db.execute(
