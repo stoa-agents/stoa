@@ -258,6 +258,8 @@ async fn initial_challenge_advertises_knock_send() {
     expected.push("instabox");
     #[cfg(feature = "krino")]
     expected.push("krino.use");
+    #[cfg(feature = "feedback")]
+    expected.push("feedback.use");
     let expected = format!("scope=\"{}\"", expected.join(" "));
     assert!(challenge.contains(&expected), "{challenge}");
 }

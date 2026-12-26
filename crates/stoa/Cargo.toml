@@ -18,7 +18,7 @@ path = "src/lib.rs"
 # Every module is compiled in by default; whether a module is on is runtime
 # state (see registry::MODULES). Build with --no-default-features for a
 # smaller binary.
-default = ["knock", "openbot", "muse", "instabox", "krino"]
+default = ["knock", "openbot", "muse", "instabox", "krino", "feedback"]
 knock = []
 openbot = []
 # Muse wake / approval-answering surface (labelled stubs). Separate from `knock` so the muse.chat /
@@ -31,6 +31,10 @@ instabox = []
 # (src/krino.rs). Read-only per instance unless explicitly
 # opted into writes.
 krino = []
+# Feedback module: agents file issues in the operator's configured repository
+# (src/feedback.rs). Off at runtime unless STOA_FEEDBACK_REPO and
+# STOA_FEEDBACK_TOKEN_FILE are both set.
+feedback = []
 
 [dependencies]
 anyhow = "1"
