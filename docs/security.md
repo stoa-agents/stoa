@@ -37,6 +37,22 @@ check (`cargo test -p stoa --test docs`).
   `test:registry::admin_tools_hidden_and_refused_without_scope`
   `test:knock::openbot_scope_boundary`
   `test:lib::oauth::tests::grant_scopes_no_crossing`
+- OpenBot operations are denied by default: a pinned host with no grant for the
+  caller (an empty database, a host seeded without operations, another client's
+  grant) shows and runs no operations tool, and an unreadable policy database
+  fails closed. Only `stoa.admin` changes pins and grants, and the `openbot`
+  scope alone cannot.
+  `test:lib::openbot::policy_db_tests::no_grant_means_no_operations_tools`
+  `test:lib::openbot::policy_db_tests::a_seeded_file_without_operations_grants_nothing`
+  `test:lib::openbot::policy_db_tests::an_unreadable_policy_database_fails_closed`
+  `test:openbot_policy::openbot_scope_alone_cannot_change_the_policy`
+- An OpenBot grant is evaluated for the authenticated caller's own client id
+  (never a request argument) united with the `*` grants; revoking a grant or
+  unpinning a host refuses the next call, while a persistent peer watch job
+  started earlier is running. Every change is audited with actor and time.
+  `test:lib::openbot::policy_db_tests::star_grant_unites_with_the_callers_own_grant`
+  `test:lib::openbot::tests::revoking_or_unpinning_refuses_the_next_call_while_the_watch_runs`
+  `test:lib::openbot::policy_db_tests::every_change_is_audited_with_actor_and_time`
 - `approvals.answer` is never implied by any other scope, admin scopes
   included, and is not granted by default or in loopback development mode.
   `test:lib::auth::tests::approvals_never_implied_and_not_in_dev`
