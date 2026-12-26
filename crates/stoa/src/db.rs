@@ -919,6 +919,33 @@ impl Db {
     ) -> anyhow::Result<GuidanceRevision> {
         let conn = self.conn.lock().unwrap();
         Self::guidance_inner(&conn, seed)?;
+        Self::append_guidance(&conn, text, updated_by)
+    }
+
+    /// Read the current guidance, pass it to `edit`, and append the result
+    /// as a new revision, all under one lock so concurrent edits cannot
+    /// overwrite each other. `edit` returns the replacement text, or a
+    /// message that rejects the edit; a rejection stores nothing and comes
+    /// back as the inner `Err`.
+    pub fn edit_guidance(
+        &self,
+        seed: &str,
+        updated_by: &str,
+        edit: impl FnOnce(&str) -> Result<String, String>,
+    ) -> anyhow::Result<Result<GuidanceRevision, String>> {
+        let conn = self.conn.lock().unwrap();
+        let current = Self::guidance_inner(&conn, seed)?;
+        match edit(&current.text) {
+            Ok(text) => Ok(Ok(Self::append_guidance(&conn, &text, updated_by)?)),
+            Err(message) => Ok(Err(message)),
+        }
+    }
+
+    fn append_guidance(
+        conn: &Connection,
+        text: &str,
+        updated_by: &str,
+    ) -> anyhow::Result<GuidanceRevision> {
         let next: i64 = conn.query_row(
             "SELECT COALESCE(MAX(version),0)+1 FROM guidance_revisions",
             [],
@@ -1050,5 +1077,23 @@ mod tests {
         assert_eq!(history[2].version, 3);
         assert_eq!(history[2].updated_by, "bob");
         assert!(history.iter().all(|r| r.updated_at > 0));
+    }
+
+    #[test]
+    fn guidance_edit_appends_the_result_and_a_rejection_stores_nothing() {
+        let db = Db::open_memory().unwrap();
+        let rev = db
+            .edit_guidance(SEED, "bob", |current| Ok(format!("{current} + edit")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rev.version, 2);
+        assert_eq!(rev.text, format!("{SEED} + edit"));
+
+        let rejected = db
+            .edit_guidance(SEED, "bob", |_| Err("nope".to_string()))
+            .unwrap();
+        assert_eq!(rejected.unwrap_err(), "nope");
+        assert_eq!(db.current_guidance(SEED).unwrap().version, 2);
+        assert_eq!(db.guidance_history().unwrap().len(), 2);
     }
 }
