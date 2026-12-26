@@ -21,7 +21,10 @@ PKCE as the proof. A client that can keep a secret registers with
 `client_secret_post` or `client_secret_basic` and gets the secret once in the
 registration response. Stoa keeps only its hash, and `/token` requires that
 secret, through the method the client registered, for the authorization-code
-and refresh grants.
+and refresh grants, and `/revoke` requires it too. `/revoke` revokes only
+refresh tokens issued to the calling client. Registration is rate-limited per
+source address and capped in total (see `STOA_REGISTER_RATE_PER_HOUR` and
+`STOA_REGISTER_MAX_CLIENTS`).
 
 ## Authentik setup
 

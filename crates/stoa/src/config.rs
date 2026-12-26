@@ -80,6 +80,10 @@ pub struct Config {
     pub feedback_token_file: Option<PathBuf>,
     pub feedback_api_base_url: String,
     pub feedback_rate_per_hour: u32,
+    // dynamic client registration (`/register`): per-source-address rate and
+    // a global cap on registered clients.
+    pub register_rate_per_hour: u32,
+    pub register_max_clients: u32,
 }
 
 /// OAuth client redirect patterns used to seed an empty registry when
@@ -314,6 +318,16 @@ impl Config {
                 .get("STOA_FEEDBACK_RATE_PER_HOUR")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5),
+            register_rate_per_hour: e
+                .get("STOA_REGISTER_RATE_PER_HOUR")
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &u32| *v > 0)
+                .unwrap_or(30),
+            register_max_clients: e
+                .get("STOA_REGISTER_MAX_CLIENTS")
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &u32| *v > 0)
+                .unwrap_or(1000),
         };
         if let Some(key) = &cfg.hardening_master_key_file {
             crate::hardening::check_key_location(key, &cfg.data_dir, cfg.secrets_dir.as_deref())?;
@@ -405,6 +419,8 @@ impl Default for Config {
             feedback_token_file: None,
             feedback_api_base_url: "https://api.github.com".into(),
             feedback_rate_per_hour: 5,
+            register_rate_per_hour: 30,
+            register_max_clients: 1000,
         }
     }
 }
@@ -580,6 +596,18 @@ pub const ENV_VARS: &[EnvVar] = &[
         "",
         Some("opencode"),
         "JSON file of OpenCode servers; seeds once (see Seeding).",
+    ),
+    var(
+        "STOA_REGISTER_RATE_PER_HOUR",
+        "30",
+        None,
+        "Dynamic client registrations allowed per source address per hour (429 with Retry-After beyond it).",
+    ),
+    var(
+        "STOA_REGISTER_MAX_CLIENTS",
+        "1000",
+        None,
+        "Cap on dynamically registered OAuth clients; registration is refused (403) at the cap.",
     ),
     var(
         "STOA_ACCESS_TOKEN_TTL_SECS",
@@ -761,6 +789,14 @@ mod tests {
             (
                 "STOA_LOCAL_AUTH_WINDOW_SECS",
                 c.local_auth_window_secs.to_string(),
+            ),
+            (
+                "STOA_REGISTER_RATE_PER_HOUR",
+                c.register_rate_per_hour.to_string(),
+            ),
+            (
+                "STOA_REGISTER_MAX_CLIENTS",
+                c.register_max_clients.to_string(),
             ),
             (
                 "STOA_ACCESS_TOKEN_TTL_SECS",

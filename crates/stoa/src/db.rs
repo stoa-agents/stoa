@@ -619,6 +619,28 @@ impl Db {
         )?;
         Ok(())
     }
+    /// Inserts a dynamically registered client unless `max_clients` are
+    /// already stored. The count and the insert share one lock, so concurrent
+    /// registrations cannot overshoot the cap. Returns `false` at the cap.
+    pub fn insert_client_capped(&self, c: &OAuthClient, max_clients: u32) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let stored: i64 = conn.query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+        if stored >= i64::from(max_clients) {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO oauth_clients(client_id,client_name,redirect_uris,created_at,token_endpoint_auth_method,secret_sha256) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                c.client_id,
+                c.client_name,
+                serde_json::to_string(&c.redirect_uris)?,
+                now_secs(),
+                c.token_endpoint_auth_method,
+                c.secret_sha256
+            ],
+        )?;
+        Ok(true)
+    }
     pub fn get_client(&self, client_id: &str) -> anyhow::Result<Option<OAuthClient>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
