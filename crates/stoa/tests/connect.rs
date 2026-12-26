@@ -94,6 +94,61 @@ fn an_unknown_client_is_an_error_listing_the_valid_names() {
 }
 
 #[tokio::test]
+async fn connect_rejects_redirected_resource_metadata() {
+    use axum::{Json, Router, response::Redirect, routing::get};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(|| async { Redirect::temporary("/other") }),
+        )
+        .route(
+            "/other",
+            get(|| async { Json(json!({"resource": "https://elsewhere.example.test/mcp"})) }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let err = Metadata::fetch(&format!("http://{addr}"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("HTTP 307"), "{err}");
+}
+
+#[tokio::test]
+async fn healthcheck_rejects_a_challenge_reached_through_a_redirect() {
+    use axum::{Router, http::StatusCode, response::Redirect, routing::post};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/mcp", post(|| async { Redirect::temporary("/other") }))
+        .route(
+            "/other",
+            post(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [("www-authenticate", "Bearer resource_metadata=\"/other\"")],
+                )
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_stoa"))
+            .arg("healthcheck")
+            .env_clear()
+            .env("STOA_BIND", addr.to_string())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "accepted a redirected challenge");
+    assert!(stderr.contains("HTTP 307"), "{stderr}");
+}
+
+#[tokio::test]
 async fn metadata_fetched_from_a_running_server_equals_the_configured_metadata() {
     let dir = std::env::temp_dir().join(format!("stoa-connect-{}", std::process::id()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
