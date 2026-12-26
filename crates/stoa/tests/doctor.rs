@@ -53,6 +53,26 @@ async fn a_healthy_configuration_passes_every_probe_and_exits_zero() {
 }
 
 #[tokio::test]
+async fn the_database_probe_reports_wal_mode_and_busy_timeout() {
+    let dir = temp_dir("db-settings");
+    let data = dir.join("data");
+    let report = run(lookup(vars(&[("STOA_DATA_DIR", data.to_str().unwrap())]))).await;
+    let probe = report.probes.iter().find(|p| p.id == "database").unwrap();
+    assert_eq!(probe.status, Status::Ok, "{}", report.to_text());
+    assert!(
+        probe.detail.contains("journal_mode=wal"),
+        "{}",
+        probe.detail
+    );
+    assert!(
+        probe.detail.contains("busy_timeout_ms=5000"),
+        "{}",
+        probe.detail
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_broken_configuration_fails_the_probes_that_cover_the_cause() {
     let dir = temp_dir("broken");
     // The data directory is a regular file, the issuer refuses connections,
