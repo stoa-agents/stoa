@@ -67,8 +67,11 @@ check (`cargo test -p stoa --test docs`).
   `test:lib::knock::tests::metadata_and_link_local_are_never_allowed`
   `test:lib::knock::tests::every_resolved_address_must_pass_and_is_the_one_pinned`
   `test:registry::callback_ranges_seed_once_and_refuse_the_floor`
-- Webhook delivery does not follow redirects.
+- Webhook delivery, OpenCode and InstaBox upstream calls do not follow
+  redirects.
   `test:knock::webhook_delivery_does_not_follow_redirects`
+  `test:integration::opencode_upstream_does_not_follow_redirects`
+  `test:instabox::instabox_api_does_not_follow_redirects`
 - The admin UI is reachable only with a session that holds `stoa.admin`, and
   the session ends when the key that opened it is disabled.
   `test:admin_ui::admin_pages_refuse_without_a_session`
@@ -115,6 +118,14 @@ These are advice, not claims.
   proxy, and run as a dedicated user.
 - Webhook secrets are stored as-is in the database (the signer needs them
   back), so the database file is as sensitive as the signing key.
+- Backups: the database runs in WAL mode, so recent writes can sit in
+  `stoa.sqlite-wal` until a checkpoint, and `stoa.sqlite-shm` is the index for
+  that file. Copying `stoa.sqlite` alone can miss committed changes. Either
+  stop Stoa and copy all three files together, or, while it runs, use
+  `sqlite3 stoa.sqlite ".backup backup.sqlite"`, which is consistent under
+  concurrent writes. A module's `receipts.sqlite` has its own sidecars and
+  needs the same treatment. `stoa doctor` reports the journal mode and busy
+  timeout of the live database.
 - The MCP library echoes tool results, including a one-time webhook secret,
   when logging at trace level. Keep production at debug or below.
 - Keep one admin key as break-glass. Local accounts and IdP claims are not

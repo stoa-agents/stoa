@@ -82,6 +82,10 @@ pub const PROBES: &[(&str, &str)] = &[
         "Enable a module with admin.set_module or from the admin UI.",
     ),
     (
+        "seeds",
+        "Stored state is authoritative once a kind is seeded: change entries with the admin tools, and remove or correct the seed input (stoa reference, Seeding).",
+    ),
+    (
         "scopes",
         "Request only scopes this build offers (stoa reference lists them) in STOA_UPSTREAM_SCOPES.",
     ),
@@ -159,6 +163,32 @@ impl Report {
         });
         out
     }
+}
+
+fn seed_detail(diffs: &[registry::SeedDiff], skipped: &[String]) -> String {
+    let mut parts: Vec<String> = diffs
+        .iter()
+        .map(|d| {
+            let state = if d.marked {
+                "already seeded, not re-applied"
+            } else if d.stored == 0 {
+                "applies on next start"
+            } else {
+                "will not apply: the store already has rows"
+            };
+            format!(
+                "{}: {} missing, {} changed ({state})",
+                d.kind, d.missing, d.changed
+            )
+        })
+        .collect();
+    if !skipped.is_empty() {
+        parts.push(format!(
+            "{} invalid seed entries are never stored",
+            skipped.len()
+        ));
+    }
+    parts.join("; ")
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -346,11 +376,31 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             None
         }
         Some(Ok(db)) => {
-            probes.push(result(
-                "database",
-                Status::Ok,
-                format!("{} is writable", config.db_path().display()),
-            ));
+            let path = config.db_path().display().to_string();
+            let (status, detail) = match db.connection_settings() {
+                Ok(s) => {
+                    let expected = s.journal_mode == "wal"
+                        && s.busy_timeout_ms == crate::db::BUSY_TIMEOUT_MS as i64;
+                    let status = if expected { Status::Ok } else { Status::Warn };
+                    let note = if expected {
+                        String::new()
+                    } else {
+                        format!(" (expected wal and {} ms)", crate::db::BUSY_TIMEOUT_MS)
+                    };
+                    (
+                        status,
+                        format!(
+                            "{path} is writable; journal_mode={}, busy_timeout_ms={}{note}",
+                            s.journal_mode, s.busy_timeout_ms
+                        ),
+                    )
+                }
+                Err(e) => (
+                    Status::Warn,
+                    format!("{path} is writable; settings unreadable: {e}"),
+                ),
+            };
+            probes.push(result("database", status, detail));
             Some(db)
         }
         Some(Err(e)) => {
@@ -522,6 +572,20 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             probes.push(result("modules", Status::Skip, "database unavailable"));
         }
     }
+
+    // seeds: seed inputs against stored state (read-only; see registry).
+    probes.push(match &db {
+        None => result("seeds", Status::Skip, "database unavailable"),
+        Some(db) => match registry::seed_differences(db, &config) {
+            Err(e) => result("seeds", Status::Fail, e.to_string()),
+            Ok((diffs, skipped)) if diffs.is_empty() && skipped.is_empty() => result(
+                "seeds",
+                Status::Ok,
+                "no seed input differs from stored state",
+            ),
+            Ok((diffs, skipped)) => result("seeds", Status::Warn, seed_detail(&diffs, &skipped)),
+        },
+    });
 
     // scopes: the scope table must agree with itself and with the request.
     probes.push(match reference::all_tools() {

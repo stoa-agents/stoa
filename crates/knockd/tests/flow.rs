@@ -106,6 +106,9 @@ struct Stub {
     url: String,
     seen: Arc<Mutex<Vec<Value>>>,
     refuse_refresh: Arc<Mutex<bool>>,
+    /// The server's inbox rows: unread until `read_at` is set by an ack.
+    inbox: Arc<Mutex<Vec<Value>>>,
+    fail_acks: Arc<Mutex<bool>>,
 }
 
 impl Stub {
@@ -114,7 +117,10 @@ impl Stub {
         let url = format!("http://{}", server.server_addr().to_ip().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let refuse_refresh = Arc::new(Mutex::new(false));
+        let inbox: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_acks = Arc::new(Mutex::new(false));
         let (s2, r2) = (seen.clone(), refuse_refresh.clone());
+        let (inbox2, fail2) = (inbox.clone(), fail_acks.clone());
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
                 let path = req.url().to_string();
@@ -128,6 +134,7 @@ impl Stub {
                 let _ = req.as_reader().read_to_string(&mut raw);
                 let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                 let mut entry = json!({"path": path, "auth": auth});
+                entry["ack"] = body["params"]["arguments"]["ack"].clone();
                 let (code, resp) = match path.as_str() {
                     "/mcp" => {
                         let method = body["method"].as_str().unwrap_or("");
@@ -136,6 +143,37 @@ impl Stub {
                         entry["label"] = body["params"]["arguments"]["label"].clone();
                         let rpc = |result: Value| json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
                         match method {
+                            "tools/call" if body["params"]["name"] == "knock.inbox" => {
+                                let args = body["params"]["arguments"].clone();
+                                let label = args["label"].as_str().unwrap_or_default();
+                                let mut rows = inbox2.lock().unwrap();
+                                let result = match args["ack"].as_array() {
+                                    Some(_) if *fail2.lock().unwrap() => json!({
+                                        "content": [{"type": "text", "text": "ack refused"}],
+                                        "isError": true}),
+                                    Some(ids) => {
+                                        for r in rows.iter_mut() {
+                                            if ids.contains(&r["event_id"]) {
+                                                r["read_at"] = json!(unix_now());
+                                            }
+                                        }
+                                        json!({"content": [{"type": "text", "text": "{\"acked\":1}"}]})
+                                    }
+                                    None => {
+                                        let msgs: Vec<Value> = rows
+                                            .iter()
+                                            .filter(|r| {
+                                                r["label"] == label && r["read_at"].is_null()
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        let text =
+                                            json!({"acked": 0, "messages": msgs}).to_string();
+                                        json!({"content": [{"type": "text", "text": text}]})
+                                    }
+                                };
+                                (200, rpc(result))
+                            }
                             "tools/call" => (
                                 200,
                                 rpc(json!({"content": [{"type": "text", "text": "claimed"}]})),
@@ -192,11 +230,40 @@ impl Stub {
             url,
             seen,
             refuse_refresh,
+            inbox,
+            fail_acks,
         }
     }
 
     fn requests(&self) -> Vec<Value> {
         self.seen.lock().unwrap().clone()
+    }
+
+    /// Store a knock for `label` in the server's inbox (unread).
+    fn queue_knock(&self, label: &str, event_id: &str, message: &str) {
+        self.inbox.lock().unwrap().push(json!({
+            "event_id": event_id,
+            "label": label,
+            "envelope": {"to": label, "from": {"kind": "agent", "label": "peer"},
+                         "reply": {"via": "knock", "label": "peer"},
+                         "correlation_id": format!("c-{event_id}"),
+                         "message": message, "hop_count": 0},
+            "received_at": unix_now(),
+            "read_at": null,
+        }));
+    }
+
+    fn unread(&self) -> usize {
+        self.inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["read_at"].is_null())
+            .count()
+    }
+
+    fn set_fail_acks(&self, on: bool) {
+        *self.fail_acks.lock().unwrap() = on;
     }
 
     fn calls(&self, method: &str, tool: Option<&str>) -> Vec<Value> {
@@ -383,6 +450,72 @@ fn text(o: &Output) -> String {
 }
 
 // -------------------------------------------------------------------- tests
+
+/// Polling mode: the knock is only in the server's inbox (no callback is
+/// ever sent), and `serve` spools it within a poll interval.
+#[test]
+fn a_polling_inbox_receives_a_knock_within_one_interval_with_no_inbound_connection() {
+    let stub = Stub::start();
+    let mut k = Knockd::init("poll-receive", &stub.url, "main.claude");
+    k.store_login(3600);
+    k.set_config(|c| c["poll"] = json!({"interval_secs": 1, "max_backoff_secs": 2}));
+    stub.queue_knock("main.claude", "evt-poll-1", "hello from afar");
+    k.start_serve(&[]);
+    eventually("the polled knock is spooled", 5, || {
+        count(&k.spool_new("main.claude")) == 1
+    });
+    let spooled: Value = serde_json::from_slice(
+        &fs::read(k.spool_new("main.claude").join("evt-poll-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spooled["eventId"], "evt-poll-1");
+    assert_eq!(spooled["data"]["message"], "hello from afar");
+    assert_eq!(spooled["data"]["from"]["label"], "peer");
+    assert!(
+        stub.calls("events/subscribe", None).is_empty(),
+        "a polling inbox is not subscribed"
+    );
+    eventually("the knock is acknowledged", 5, || stub.unread() == 0);
+}
+
+/// Acked knocks leave the server's unread list; a knock whose ack failed
+/// stays listed and is offered again, but is spooled only once.
+#[test]
+fn acknowledged_knocks_are_not_redelivered_and_unacknowledged_ones_are() {
+    let stub = Stub::start();
+    stub.set_fail_acks(true);
+    let mut k = Knockd::init("poll-ack", &stub.url, "main.claude");
+    k.store_login(3600);
+    k.set_config(|c| c["poll"] = json!({"interval_secs": 1, "max_backoff_secs": 1}));
+    stub.queue_knock("main.claude", "evt-a", "one");
+    k.start_serve(&[]);
+    eventually("the knock is spooled", 5, || {
+        count(&k.spool_new("main.claude")) == 1
+    });
+    // the ack keeps failing: the server offers the same knock again and again
+    eventually("the unacknowledged knock is offered again", 8, || {
+        stub.calls("tools/call", Some("knock.inbox"))
+            .iter()
+            .filter(|c| c["ack"].is_null() && c["label"] == "main.claude")
+            .count()
+            >= 3
+    });
+    assert_eq!(stub.unread(), 1, "unacknowledged knock stays unread");
+    assert_eq!(
+        count(&k.spool_new("main.claude")),
+        1,
+        "a redelivered knock is not spooled twice"
+    );
+
+    stub.set_fail_acks(false);
+    eventually("the knock is acknowledged", 8, || stub.unread() == 0);
+    let acks = stub.calls("tools/call", Some("knock.inbox"));
+    assert!(
+        acks.iter().any(|c| c["ack"] == json!(["evt-a"])),
+        "the ack names the spooled event"
+    );
+    assert_eq!(count(&k.spool_new("main.claude")), 1);
+}
 
 #[test]
 fn serve_picks_up_a_new_label_without_restart() {

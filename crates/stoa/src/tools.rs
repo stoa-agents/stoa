@@ -2090,6 +2090,13 @@ pub struct GuidanceUpdateParams {
     pub text: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuidanceHistoryParams {
+    /// A revision number whose full text to return. Omit to list every
+    /// revision, newest first, without text.
+    pub version: Option<i64>,
+}
+
 #[tool_router(router = general_tool_router)]
 impl StoaServer {
     // ---------- general module (no feature gate, no module scope) ----------
@@ -2155,6 +2162,49 @@ impl StoaServer {
             "updated_by": revision.updated_by,
             "updated_at": revision.updated_at,
         }))
+    }
+
+    #[tool(
+        name = "general.guidance_history",
+        description = "Read the revision history of the shared coordination house rules (general.guidance). With no arguments, lists every revision newest first: version, updated_by, updated_at (no text). With `version`, returns that revision's full text with its version, updated_by and updated_at. Read-only: revisions are never changed. History is visible to every participant, including text that was later replaced, so never put secrets in guidance. Unknown versions are not_found. Available to any authenticated participant; no module scope required."
+    )]
+    async fn general_guidance_history(
+        &self,
+        Parameters(p): Parameters<GuidanceHistoryParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        // No require(): same general.* rule as general.guidance.
+        let db = &self.state.db;
+        // Seeds the factory default on a fresh DB, so the list is never empty.
+        db.current_guidance(GUIDANCE_TEXT)
+            .map_err(|e| err(OcError::Unavailable(e.to_string())))?;
+        if let Some(version) = p.version {
+            let revision = db
+                .guidance_revision(version)
+                .map_err(|e| err(OcError::Unavailable(e.to_string())))?
+                .ok_or_else(|| err(OcError::NotFound(format!("guidance revision {version}"))))?;
+            return ok(json!({
+                "version": revision.version,
+                "text": revision.text,
+                "updated_by": revision.updated_by,
+                "updated_at": revision.updated_at,
+            }));
+        }
+        let mut revisions = db
+            .guidance_history()
+            .map_err(|e| err(OcError::Unavailable(e.to_string())))?;
+        revisions.reverse();
+        let listed: Vec<Value> = revisions
+            .iter()
+            .map(|r| {
+                json!({
+                    "version": r.version,
+                    "updated_by": r.updated_by,
+                    "updated_at": r.updated_at,
+                })
+            })
+            .collect();
+        ok(json!({ "revisions": listed }))
     }
 }
 
@@ -4756,7 +4806,8 @@ impl ServerHandler for StoaServer {
         let auth = auth_of(&ctx);
         let mut tools = self.tool_router.list_all();
         // general.* rule: tools in the general namespace (today:
-        // general.guidance and general.guidance_update) are visible to
+        // general.guidance, general.guidance_history and
+        // general.guidance_update) are visible to
         // every authenticated participant. No filter below strips
         // them — each filter only removes its own module's namespace,
         // or bare opencode names.

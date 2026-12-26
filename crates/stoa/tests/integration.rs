@@ -1667,6 +1667,106 @@ async fn general_guidance_update_roundtrip_across_principals() {
 }
 
 #[tokio::test]
+async fn general_guidance_history_lists_newest_first_and_returns_an_earlier_revision() {
+    // Two single-scope keys, as for the update round-trip: the history
+    // tool is a general.* tool, so no module scope is needed to read it.
+    let h = spawn_mcp(|_, dir| {
+        let keys = json!([
+            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send"]},
+            {"name": "openbotonly", "key_sha256": sha256_hex(OPENBOTONLY), "scopes": ["openbot"]},
+        ]);
+        std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
+    })
+    .await;
+
+    for key in [KNOCKONLY, OPENBOTONLY] {
+        let names = tool_names(&h, key).await;
+        assert!(
+            names.iter().any(|n| n == "general.guidance_history"),
+            "{names:?}"
+        );
+    }
+
+    // Fresh DB: the history holds the seed as the only revision.
+    let (status, v) = h
+        .tool(KNOCKONLY, "general.guidance_history", json!({}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let revisions = Harness::structured(&v)["revisions"].clone();
+    assert_eq!(revisions.as_array().unwrap().len(), 1, "{revisions}");
+    assert_eq!(revisions[0]["version"], 1, "{revisions}");
+
+    // Two updates by one principal, read back by another.
+    let first = "First house rules.";
+    let second = "Second house rules.";
+    for text in [first, second] {
+        let (status, v) = h
+            .tool(KNOCKONLY, "general.guidance_update", json!({"text": text}))
+            .await;
+        assert_eq!(status, 200, "{v}");
+    }
+
+    // The listing is newest first, carries version/actor/time, and no text.
+    let (status, v) = h
+        .tool(OPENBOTONLY, "general.guidance_history", json!({}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let revisions = Harness::structured(&v)["revisions"].clone();
+    let versions: Vec<i64> = revisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["version"].as_i64().unwrap())
+        .collect();
+    assert_eq!(versions, vec![3, 2, 1], "{revisions}");
+    assert_eq!(
+        revisions[0]["updated_by"], "static|static:knockonly",
+        "{revisions}"
+    );
+    assert_eq!(revisions[2]["updated_by"], "system:seed", "{revisions}");
+    assert!(
+        revisions[0]["updated_at"].as_i64().unwrap() > 0,
+        "{revisions}"
+    );
+    assert!(revisions[0].get("text").is_none(), "{revisions}");
+
+    // An earlier revision is retrievable by version, with its own text.
+    let (status, v) = h
+        .tool(
+            OPENBOTONLY,
+            "general.guidance_history",
+            json!({"version": 2}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let sc = Harness::structured(&v);
+    assert_eq!(sc["version"], 2, "{sc}");
+    assert_eq!(sc["text"], first, "{sc}");
+    assert_eq!(sc["updated_by"], "static|static:knockonly", "{sc}");
+
+    // A version that was never written is a not_found error.
+    let (_, v) = h
+        .tool(
+            OPENBOTONLY,
+            "general.guidance_history",
+            json!({"version": 99}),
+        )
+        .await;
+    assert!(v.get("error").is_some(), "{v}");
+    assert_eq!(v["error"]["data"]["kind"], "not_found", "{v}");
+
+    // Unauthenticated callers get nothing.
+    let (status, _, _) = h
+        .rpc(
+            None,
+            "tools/call",
+            json!({"name": "general.guidance_history", "arguments": {}}),
+        )
+        .await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
 async fn send_message_model_switch_precedes_prompt() {
     let (oc, mock) = spawn_mock_opencode_full("pass-a", "2.5.1").await;
     let h = spawn_mcp(|_, _| {}).await;
@@ -2077,4 +2177,57 @@ async fn pkce_s256_is_required() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn opencode_upstream_does_not_follow_redirects() {
+    // The target would answer /api/info; the server answers 307 to it. A
+    // followed redirect would reach the target with the password attached.
+    let hits = Arc::new(Mutex::new(0usize));
+    let target_hits = hits.clone();
+    let target = Router::new().fallback(move || {
+        let hits = target_hits.clone();
+        async move {
+            *hits.lock().unwrap() += 1;
+            Json(json!({"version": "2.5.1", "hostname": "target"}))
+        }
+    });
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(target_listener, target).await.unwrap() });
+    let location = format!("http://{target_addr}/api/info");
+    let redirector = Router::new().fallback(move || {
+        let location = location.clone();
+        async move {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [("location", location)],
+                "moved",
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, redirector).await.unwrap() });
+
+    let h = spawn_mcp(|_, _| {}).await;
+    std::fs::write(h.dir.join("secrets/oc-redirect"), "pass-r").unwrap();
+    let (_, v) = h
+        .tool(
+            ADMIN,
+            "add_server",
+            json!({"name": "oc-redirect", "url": redirect_base, "credential_ref": "oc-redirect", "validate": false}),
+        )
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+    let (_, v) = h
+        .tool(AGENT, "test_server", json!({"name": "oc-redirect"}))
+        .await;
+    assert_eq!(Harness::structured(&v)["ok"], false, "{v}");
+    assert_eq!(
+        *hits.lock().unwrap(),
+        0,
+        "a redirect was followed to the target"
+    );
 }
