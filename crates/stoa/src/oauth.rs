@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 #[cfg(any(feature = "muse", test))]
 use crate::auth::SCOPE_MUSE_CHAT;
 use crate::auth::{
-    Claims, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_INSTABOX, SCOPE_INSTABOX_ADMIN,
-    SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE, SCOPE_OPENBOT,
-    SCOPE_OPENBOT_ADMIN, SCOPE_USE, admin_of, issue_downstream_local_token, issue_downstream_token,
-    validate_issuer_jwt,
+    Claims, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_FEEDBACK_USE, SCOPE_INSTABOX,
+    SCOPE_INSTABOX_ADMIN, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE,
+    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, admin_of, issue_downstream_local_token,
+    issue_downstream_token, validate_issuer_jwt,
 };
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
@@ -46,6 +46,8 @@ pub fn facade_scopes() -> Vec<&'static str> {
     scopes.extend([SCOPE_INSTABOX, SCOPE_INSTABOX_ADMIN]);
     #[cfg(feature = "krino")]
     scopes.extend([SCOPE_KRINO_USE, SCOPE_KRINO_ADMIN]);
+    #[cfg(feature = "feedback")]
+    scopes.push(SCOPE_FEEDBACK_USE);
     #[cfg(feature = "muse")]
     scopes.extend([SCOPE_MUSE_CHAT, SCOPE_APPROVALS_ANSWER]);
     scopes
