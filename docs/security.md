@@ -217,6 +217,25 @@ check (`cargo test -p stoa --test docs`).
   `test:admin_ui::admin_pages_refuse_without_a_session`
   `test:admin_ui::sign_in_requires_stoa_admin`
   `test:admin_ui::session_ends_when_its_key_is_disabled`
+- The admin UI signs in through Stoa's own authorization flow as the built-in
+  client `stoa-admin-ui`: PKCE, a fixed redirect to `/admin/callback`, no
+  secret and no refresh token. It is the only client that can be granted
+  `stoa.admin` through OAuth, and only to an identity entitled to it: a local
+  account that holds `stoa.admin`, or an upstream identity with the
+  `stoa_admin` claim. Dynamically registered, static and machine clients are
+  refused it. The token it receives starts the UI session and is discarded: it
+  is refused as a bearer at `/mcp`, so OAuth still never yields `stoa.admin`
+  for MCP calls.
+  `test:admin_ui::builtin_client_signs_a_local_admin_in_through_the_authorization_flow`
+  `test:admin_ui::only_the_builtin_admin_client_can_be_granted_stoa_admin`
+  `test:integration::upstream_admin_signs_in_through_the_built_in_client_only_with_the_claim`
+  `test:lib::oauth::tests::admin_ui_grant_is_only_requested_and_entitled_stoa_admin`
+- The built-in sign-in's `state` is single-use and bound to the browser that
+  started it by a cookie, and its authorization code is single-use, PKCE-bound
+  and redirect-bound. A mismatched state, a foreign browser, a replayed
+  callback or a wrong verifier starts no session.
+  `test:admin_ui::builtin_admin_sign_in_rejects_bad_state_wrong_browser_and_replayed_callbacks`
+  `test:admin_ui::builtin_client_codes_are_single_use_and_pkce_and_redirect_bound`
 - Admin UI sign-in with a local account needs `stoa.admin` on that account, a
   same-origin request and the local sign-in rate limit, and only when local
   sign-in is enabled. The session ends on the next request once the account is
@@ -225,10 +244,12 @@ check (`cargo test -p stoa --test docs`).
   `test:admin_ui::local_admin_sign_in_rejects_what_it_should`
   `test:admin_ui::local_admin_sign_in_is_rate_limited`
   `test:admin_ui::local_admin_session_ends_when_the_account_loses_access`
+  `test:admin_ui::builtin_admin_session_ends_when_the_account_is_disabled`
 - `stoa.admin` can be listed for a local account, but an OAuth request never
-  grants it.
+  grants it, except to the built-in admin client as described above.
   `test:lib::local_auth::tests::stoa_admin_is_storable_but_never_oauth_granted`
   `test:local_auth::local_scope_intersection_no_implicit_admin_or_approvals`
+  `test:admin_ui::only_the_builtin_admin_client_can_be_granted_stoa_admin`
 - Every admin UI change needs a same-origin request and the session's CSRF
   token; the pages load no script or external asset and the session cookie is
   HttpOnly and SameSite=Strict.
@@ -280,9 +301,12 @@ These are advice, not claims.
   timeout of the live database.
 - The MCP library echoes tool results, including a one-time webhook secret,
   when logging at trace level. Keep production at debug or below.
-- A session from a pasted access token lasts at most an hour and is not
-  re-checked against revocation. Prefer a local account or an admin key, whose
-  sessions end when the account or key is disabled.
+- A session for an upstream identity, whether from the built-in sign-in or a
+  pasted access token, lasts at most an hour and is not re-checked against the
+  identity provider: disabling or revoking that identity there does not end the
+  session before then, and a restart ends it. Prefer a local account or an
+  admin key, whose sessions end on the next request when the account or key is
+  disabled.
 - Keep one admin key as break-glass. Local accounts and IdP claims are not
   counted when Stoa protects the last admin; `stoa admin-key-add` on the host
   is the recovery path.

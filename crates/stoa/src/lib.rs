@@ -348,6 +348,11 @@ pub(crate) async fn authenticate(state: &AppState, token: &str) -> Option<AuthCo
     if let Ok(validated) =
         auth::validate_downstream_token_full(&state.signing_key, &state.config, token)
     {
+        // The admin UI's token starts its browser session and is discarded;
+        // it is never a bearer for /mcp, so OAuth never yields stoa.admin there.
+        if validated.ctx.client_id.as_deref() == Some(oauth::ADMIN_UI_CLIENT_ID) {
+            return None;
+        }
         if let Some((account, version)) = validated.local {
             // Local-account tokens are re-checked against live account state
             // on every request so disable/expiry/reset/token-version bumps
@@ -533,6 +538,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(admin_ui::login_form).post(admin_ui::login),
         )
         .route("/admin/login/local", post(admin_ui::local_login))
+        .route("/admin/oauth/start", get(admin_ui::oauth_start))
+        .route("/admin/callback", get(admin_ui::oauth_callback))
         .route("/admin/logout", post(admin_ui::logout))
         .route("/admin/act", post(admin_ui::act))
         .route("/admin/scopes", post(admin_ui::set_scopes))
