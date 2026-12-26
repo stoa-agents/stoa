@@ -156,8 +156,8 @@ pub fn render() -> anyhow::Result<String> {
     out.push_str("\n## Environment variables\n\n");
     out.push_str(
         "Variables are read at start-up. Registration (keys, clients, redirects, callback \
-         ranges, servers, accounts, instances) is database state: variables and seed files \
-         only seed an empty registry once.\n\n",
+         ranges, servers, accounts, instances) is database state. The variables and seed files \
+         that feed it follow the rule in [Seeding](#seeding).\n\n",
     );
     out.push_str("| Variable | Default | Module | Meaning |\n|---|---|---|---|\n");
     for v in ENV_VARS {
@@ -186,6 +186,29 @@ pub fn render() -> anyhow::Result<String> {
         let _ = writeln!(out, "- `{name}`: {doc}");
     }
 
+    out.push_str("\n## Seeding\n\n");
+    out.push_str(
+        "The seed inputs are the environment variables and seed files for static keys, machine \
+         clients, redirect patterns, callback ranges, the OpenBot endpoint settings, servers, \
+         InstaBox accounts and Krino instances. Every one follows the same rule:\n\n\
+         1. A kind is seeded at most once per database. Start-up seeds it only while it has no \
+         marker in the `registry_seeded` table.\n\
+         2. A seed applies to an empty kind. If a kind already has rows when start-up first \
+         looks at it, nothing is imported and the kind is marked. For settings, only the seeded \
+         setting names count; module toggles do not.\n\
+         3. An entry that fails validation is skipped with a warning and the rest are stored. A \
+         kind that stores nothing gets no marker, so it is tried again on the next start.\n\
+         4. Once a kind is marked its seed input is no longer read. Deleting a row or unsetting a \
+         setting is final, and a later change to the input never overwrites stored state. Use \
+         the admin tools to change stored state.\n\
+         5. A seed file that is missing is no input. A seed file that cannot be read or parsed is \
+         reported and treated as no input.\n\
+         6. The inserts and the marker commit together.\n\n\
+         `stoa doctor` (probe `seeds`) compares each seed input with the stored rows and reports \
+         the entries that are missing or changed, and the invalid entries that are skipped. It \
+         changes nothing.\n",
+    );
+
     out.push_str("\n## Database schema\n\n");
     let _ = writeln!(
         out,
@@ -200,7 +223,7 @@ pub fn render() -> anyhow::Result<String> {
 
     out.push_str("\n## Default OAuth client redirects\n\n");
     out.push_str(
-        "Seed an empty registry once when `STOA_ALLOWED_CLIENT_REDIRECTS` is unset. A pattern is \
+        "Seeded under [Seeding](#seeding) when `STOA_ALLOWED_CLIENT_REDIRECTS` is unset. A pattern is \
          an exact URI, a prefix ending in `/*`, or `:*` for any port. Only https, or http on \
          loopback, is ever accepted.\n\n",
     );

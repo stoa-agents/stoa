@@ -208,7 +208,7 @@ Scope is what a call needs. `any` means every authenticated caller. `tools/list`
 
 ## Environment variables
 
-Variables are read at start-up. Registration (keys, clients, redirects, callback ranges, servers, accounts, instances) is database state: variables and seed files only seed an empty registry once.
+Variables are read at start-up. Registration (keys, clients, redirects, callback ranges, servers, accounts, instances) is database state. The variables and seed files that feed it follow the rule in [Seeding](#seeding).
 
 | Variable | Default | Module | Meaning |
 |---|---|---|---|
@@ -232,17 +232,17 @@ Variables are read at start-up. Registration (keys, clients, redirects, callback
 | `STOA_TRUSTED_PROXIES` | unset | core | Comma-separated proxy IPs/CIDRs whose forwarded headers are honoured. |
 | `STOA_LOCAL_AUTH_MAX_ATTEMPTS` | `5` | core | Failed sign-ins allowed per window. |
 | `STOA_LOCAL_AUTH_WINDOW_SECS` | `300` | core | Sign-in rate-limit window. |
-| `STOA_ALLOWED_CLIENT_REDIRECTS` | `built-in list` | core | OAuth client redirect patterns; only seeds an empty registry once. |
-| `STOA_STATIC_KEYS_FILE` | `<STOA_SECRETS_DIR>/static-keys.json if present` | core | Static key seed file; only seeds an empty registry once. |
-| `STOA_MACHINE_CLIENTS_FILE` | `<STOA_SECRETS_DIR>/machine-clients.json if present` | core | Machine client seed file; only seeds an empty registry once. |
-| `STOA_SEED_SERVERS_FILE` | unset | `opencode` | JSON file of OpenCode servers to register if absent. |
+| `STOA_ALLOWED_CLIENT_REDIRECTS` | `built-in list` | core | OAuth client redirect patterns; seeds once (see Seeding). |
+| `STOA_STATIC_KEYS_FILE` | `<STOA_SECRETS_DIR>/static-keys.json if present` | core | Static key seed file; seeds once (see Seeding). |
+| `STOA_MACHINE_CLIENTS_FILE` | `<STOA_SECRETS_DIR>/machine-clients.json if present` | core | Machine client seed file; seeds once (see Seeding). |
+| `STOA_SEED_SERVERS_FILE` | unset | `opencode` | JSON file of OpenCode servers; seeds once (see Seeding). |
 | `STOA_ACCESS_TOKEN_TTL_SECS` | `300` | core | Lifetime of issued access tokens. |
 | `STOA_REFRESH_TOKEN_TTL_SECS` | `2592000` | core | Lifetime of issued refresh tokens. |
 | `STOA_LEGACY_SESSION_MODE` | `false` | core | Use stateful MCP sessions with SSE instead of stateless JSON responses. |
 | `STOA_MAX_BODY_BYTES` | `4194304` | core | Maximum request body size. |
 | `STOA_REQUEST_TIMEOUT_SECS` | `30` | core | Timeout for upstream requests. |
 | `STOA_CONNECT_TIMEOUT_SECS` | `10` | core | Connect timeout for upstream requests. |
-| `STOA_ALLOWED_CALLBACK_RANGES` | unset | `knock` | CIDRs seeded once into the webhook callback-range registry; link-local and metadata ranges are always refused. |
+| `STOA_ALLOWED_CALLBACK_RANGES` | unset | `knock` | CIDRs seeded once into the webhook callback-range registry (see Seeding); link-local and metadata ranges are always refused. |
 | `STOA_KNOCK_RATE_PER_MIN` | `60` | `knock` | Knocks per minute per sender. |
 | `STOA_KNOCK_MAX_HOPS` | `8` | `knock` | Maximum hop count on a knock envelope. |
 | `STOA_KNOCK_RETRY_BASE_MS` | `1000` | `knock` | Base delay for webhook delivery retries. |
@@ -250,11 +250,11 @@ Variables are read at start-up. Registration (keys, clients, redirects, callback
 | `STOA_OPENBOT_SESSION_CREDENTIAL_REF` | unset | `openbot` | Credential file name (in the secrets directory) holding the account session. |
 | `STOA_OPENBOT_POLICY_PATH` | unset | `openbot` | Host policy file; without it no host is reachable. |
 | `STOA_OPENBOT_STATE_DIR` | unset | `openbot` | Directory for the receipts and channel-feed store. |
-| `STOA_OPENBOT_API_URL` | unset | `openbot` | Account API origin; required, no default. Seeds the openbot_api_url setting once. |
-| `STOA_OPENBOT_SIGNAL_URL` | unset | `openbot` | Signal server URL; required, no default. Seeds the openbot_signal_url setting once. |
+| `STOA_OPENBOT_API_URL` | unset | `openbot` | Account API origin; required, no default. Seeds the openbot_api_url setting once (see Seeding). |
+| `STOA_OPENBOT_SIGNAL_URL` | unset | `openbot` | Signal server URL; required, no default. Seeds the openbot_signal_url setting once (see Seeding). |
 | `STOA_INSTABOX_API_BASE_URL` | `https://api.instabox.sh` | `instabox` | API base URL accounts default to. |
-| `STOA_SEED_INSTABOX_ACCOUNTS_FILE` | unset | `instabox` | JSON file of InstaBox accounts to register if absent. |
-| `STOA_SEED_KRINO_INSTANCES_FILE` | unset | `krino` | JSON file of Krino instances to register if absent. |
+| `STOA_SEED_INSTABOX_ACCOUNTS_FILE` | unset | `instabox` | JSON file of InstaBox accounts; seeds once (see Seeding). |
+| `STOA_SEED_KRINO_INSTANCES_FILE` | unset | `krino` | JSON file of Krino instances; seeds once (see Seeding). |
 | `STOA_KRINO_ALLOW_LOOPBACK_HTTP` | `false` | `krino` | Allow plain-HTTP loopback Krino endpoints (tests only). |
 | `RUST_LOG` | `info` | core | Log filter (`tracing` env-filter syntax). |
 
@@ -265,6 +265,19 @@ Set with `admin.set_setting`, listed with `admin.list_settings`, effective on th
 - `openbot_api_url`: OpenBot account API origin (https, no path). Required to use the openbot module.
 - `openbot_signal_url`: OpenBot signal server URL (wss). Required to use the openbot module.
 
+## Seeding
+
+The seed inputs are the environment variables and seed files for static keys, machine clients, redirect patterns, callback ranges, the OpenBot endpoint settings, servers, InstaBox accounts and Krino instances. Every one follows the same rule:
+
+1. A kind is seeded at most once per database. Start-up seeds it only while it has no marker in the `registry_seeded` table.
+2. A seed applies to an empty kind. If a kind already has rows when start-up first looks at it, nothing is imported and the kind is marked. For settings, only the seeded setting names count; module toggles do not.
+3. An entry that fails validation is skipped with a warning and the rest are stored. A kind that stores nothing gets no marker, so it is tried again on the next start.
+4. Once a kind is marked its seed input is no longer read. Deleting a row or unsetting a setting is final, and a later change to the input never overwrites stored state. Use the admin tools to change stored state.
+5. A seed file that is missing is no input. A seed file that cannot be read or parsed is reported and treated as no input.
+6. The inserts and the marker commit together.
+
+`stoa doctor` (probe `seeds`) compares each seed input with the stored rows and reports the entries that are missing or changed, and the invalid entries that are skipped. It changes nothing.
+
 ## Database schema
 
 Schema version 1, recorded in the database (`PRAGMA user_version`). Start-up migrates an older database forward one step at a time and refuses a database written by a newer version; `stoa doctor` (probe `schema`) reports either case without changing anything.
@@ -273,7 +286,7 @@ Schema version 1, recorded in the database (`PRAGMA user_version`). Start-up mig
 
 ## Default OAuth client redirects
 
-Seed an empty registry once when `STOA_ALLOWED_CLIENT_REDIRECTS` is unset. A pattern is an exact URI, a prefix ending in `/*`, or `:*` for any port. Only https, or http on loopback, is ever accepted.
+Seeded under [Seeding](#seeding) when `STOA_ALLOWED_CLIENT_REDIRECTS` is unset. A pattern is an exact URI, a prefix ending in `/*`, or `:*` for any port. Only https, or http on loopback, is ever accepted.
 
 - `https://chatgpt.com/connector_platform_oauth_redirect`
 - `https://chatgpt.com/connector/oauth/*`

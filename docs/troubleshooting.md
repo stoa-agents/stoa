@@ -9,6 +9,7 @@ symptom `stoa doctor` cannot detect is not listed here.
 - Startup or requests fail with database errors: `doctor:database`
 - claude.ai or ChatGPT cannot reach the server: `doctor:base_url`
 - Every `/mcp` request is answered 403: `doctor:host_allowlist`
+- A seed variable or seed file has no effect, or differs from what is stored: `doctor:seeds`
 - Sign-in fails or redirects to a broken page: `doctor:issuer`
 - A webhook subscriber on a private network is refused: `doctor:callback_ranges`
 - A module's tools are missing from `tools/list`: `doctor:modules`
