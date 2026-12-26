@@ -2,7 +2,7 @@ Add Stoa to Claude Code:
 
   claude mcp add --transport http stoa https://stoa.example.test/mcp
 
-Then run /mcp inside Claude Code, pick stoa and sign in.
+Then run /mcp inside Claude Code, select stoa and follow the steps in your browser to sign in.
 
 With a static key instead of OAuth:
 
