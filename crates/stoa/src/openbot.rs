@@ -7430,7 +7430,14 @@ for await(const line of lines) {
         assert!(matches!(err, OpenBotError::Refused(_)), "{err}");
         assert!(fallback.calls.lock().unwrap().is_empty());
 
-        set_grant(&db, "admin", "one", "client-a", Some(&json!({"inspect": true}))).unwrap();
+        set_grant(
+            &db,
+            "admin",
+            "one",
+            "client-a",
+            Some(&json!({"inspect": true})),
+        )
+        .unwrap();
         call(&module, "client-a", &args).await.unwrap();
         assert_eq!(fallback.calls.lock().unwrap().len(), 1);
         // Another client is not affected by client-a's grant.
@@ -7624,7 +7631,14 @@ mod policy_db_tests {
             assert!(!any_host_visible(Some(&pinned), op), "{op}");
         }
         // Another client's own grant does not leak to this client.
-        set_grant(&db, "admin", "one", "client-b", Some(&json!({"inspect": true}))).unwrap();
+        set_grant(
+            &db,
+            "admin",
+            "one",
+            "client-b",
+            Some(&json!({"inspect": true})),
+        )
+        .unwrap();
         let a = load_db_policy(&db, Some("client-a")).unwrap();
         assert!(!any_host_visible(Some(&a), "list_attention"));
     }
@@ -7636,8 +7650,11 @@ mod policy_db_tests {
         let dir = std::env::temp_dir().join(format!("stoa-obseed-deny-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("policy.json");
-        std::fs::write(&path, json!({"hosts": {"one": {"fingerprint": fp()}}}).to_string())
-            .unwrap();
+        std::fs::write(
+            &path,
+            json!({"hosts": {"one": {"fingerprint": fp()}}}).to_string(),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let db = fresh_db();
         seed_policy_from_file(&db, Some(&path)).unwrap();
@@ -7666,7 +7683,10 @@ mod policy_db_tests {
         };
         assert!(module.current_policy(Some("client-a")).is_none());
         assert!(module.pinned_host_ids().is_empty());
-        assert!(!any_host_visible(module.current_policy(None).as_ref(), "list_attention"));
+        assert!(!any_host_visible(
+            module.current_policy(None).as_ref(),
+            "list_attention"
+        ));
         let err = module
             .run_operation(
                 Some("client-a"),
