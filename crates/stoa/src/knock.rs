@@ -2547,6 +2547,33 @@ mod tests {
     }
 
     #[test]
+    fn derived_secret_shown_at_subscribe_verifies_the_signed_delivery() {
+        // A receiver holding only the secret shown at subscribe time verifies
+        // what the server signs, before and after a rotation.
+        let key = MasterKey::from_bytes(vec![7; 32]).unwrap();
+        let svc = derived_service(Arc::new(Db::open_memory().unwrap()), &key);
+        let first = reg_webhook(&svc, "a", None, false);
+        let shown_v1 = decode_whsec_secret(&first.generated_secret.unwrap()).unwrap();
+        let body = br#"{"x":1}"#;
+        let keys = svc.webhook_signing_secrets(&first.subscriber).unwrap();
+        let header = sign(&keys[0], "evt_1", 1_700_000_000, body);
+        assert!(stoa_wire::verify(&shown_v1, "evt_1", 1_700_000_000, body, &header));
+        assert!(!stoa_wire::verify(&shown_v1, "evt_1", 1_700_000_000, b"{}", &header));
+
+        let rotated = reg_webhook(&svc, "a", None, true);
+        let shown_v2 = decode_whsec_secret(&rotated.generated_secret.unwrap()).unwrap();
+        let keys = svc.webhook_signing_secrets(&rotated.subscriber).unwrap();
+        let header = keys
+            .iter()
+            .map(|k| sign(k, "evt_2", 1_700_000_000, body))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // The new secret verifies, and so does the old one in the window.
+        assert!(stoa_wire::verify(&shown_v2, "evt_2", 1_700_000_000, body, &header));
+        assert!(stoa_wire::verify(&shown_v1, "evt_2", 1_700_000_000, body, &header));
+    }
+
+    #[test]
     fn derived_rows_hold_a_version_not_a_secret() {
         let key = MasterKey::from_bytes(vec![7; 32]).unwrap();
         let db = Arc::new(Db::open_memory().unwrap());

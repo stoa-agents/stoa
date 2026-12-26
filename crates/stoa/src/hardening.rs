@@ -36,17 +36,47 @@ impl std::fmt::Debug for MasterKey {
     }
 }
 
-/// Refuse a master key file inside the data or secrets directory. Paths are
-/// compared as absolute paths, so a relative configuration cannot slip past.
+/// An absolute path with symlinks and `..` resolved as far as the path
+/// exists; the part that does not exist yet is normalised lexically.
+fn resolve(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = abs.clone();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut resolved = loop {
+        if let Ok(real) = existing.canonicalize() {
+            break real;
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name.to_os_string());
+                existing = parent.to_path_buf();
+            }
+            _ => break abs.clone(),
+        }
+    };
+    for name in rest.into_iter().rev() {
+        match Path::new(&name).components().next() {
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            _ => resolved.push(name),
+        }
+    }
+    resolved
+}
+
+/// Refuse a master key file inside the data or secrets directory. Both sides
+/// are resolved first (relative paths, `..` and symlinks included), so none of
+/// them can slip the key into the data volume.
 pub fn check_key_location(
     key: &Path,
     data_dir: &Path,
     secrets_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let key = abs(key);
-    let mut dirs: Vec<PathBuf> = vec![abs(data_dir)];
-    dirs.extend(secrets_dir.map(abs));
+    let key = resolve(key);
+    let mut dirs: Vec<PathBuf> = vec![resolve(data_dir)];
+    dirs.extend(secrets_dir.map(resolve));
     if dirs.iter().any(|d| key.starts_with(d)) {
         bail!(
             "STOA_HARDENING_MASTER_KEY_FILE must be outside STOA_DATA_DIR and STOA_SECRETS_DIR, \
@@ -111,6 +141,37 @@ mod tests {
         assert!(check_key_location(&data.join("master.key"), data, None).is_err());
         assert!(check_key_location(&secrets.join("master.key"), data, Some(secrets)).is_err());
         assert!(check_key_location(Path::new("/etc/stoa/master.key"), data, Some(secrets)).is_ok());
+    }
+
+    #[test]
+    fn key_location_check_sees_through_dotdot_and_relative_paths() {
+        let data = Path::new("/var/lib/stoa/data");
+        let sneaky = Path::new("/var/lib/stoa/other/../data/master.key");
+        assert!(check_key_location(sneaky, data, None).is_err());
+        let dir = std::env::temp_dir().join(format!("stoa-hardening-rel-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let rel_data = dir.join("data/../data");
+        assert!(check_key_location(&dir.join("data/master.key"), &rel_data, None).is_err());
+        assert!(check_key_location(&dir.join("master.key"), &rel_data, None).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_location_check_sees_through_symlinks() {
+        let dir = std::env::temp_dir().join(format!("stoa-hardening-sym-{}", std::process::id()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("master.key"), "k").unwrap();
+        // A key path outside the data directory that links into it.
+        let link = dir.join("link.key");
+        std::os::unix::fs::symlink(data.join("master.key"), &link).unwrap();
+        assert!(check_key_location(&link, &data, None).is_err());
+        // A data directory reached through a symlink.
+        let data_link = dir.join("data-link");
+        std::os::unix::fs::symlink(&data, &data_link).unwrap();
+        assert!(check_key_location(&data.join("master.key"), &data_link, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -29,14 +29,25 @@ check (`cargo test -p stoa --test docs`).
   default) derives a webhook signing secret from a master key, the subscriber
   label and a version. The database keeps only the version, and rotating the
   version changes the secret. Without the key, a derived secret is never
-  guessed: delivery fails closed.
+  guessed: delivery fails closed. The secret is shown once, in the response to
+  subscribe or rotate; no tool or command shows it again, and only someone
+  holding the master key file can re-derive it (label and version are in the
+  database). Unregistering a label deletes its version, so registering it again
+  starts at version 1 and yields the same secret as before: rotate after
+  re-registering. Explicit subscriber-supplied secrets are still stored as given
+  (encryption at rest for them is a follow-up).
+  `test:lib::knock::tests::derived_secret_shown_at_subscribe_verifies_the_signed_delivery`
   `test:lib::knock::tests::derived_webhook_secrets_follow_the_version`
   `test:lib::knock::tests::derived_rows_hold_a_version_not_a_secret`
   `test:lib::knock::tests::derived_secrets_fail_closed_without_the_master_key`
 - The master key file must lie outside the data and secrets directories, so the
-  key is never stored in the data volume; the server reads it and never writes
-  it, and its debug output is redacted.
+  key is never stored in the data volume; relative paths, `..` and symlinks are
+  resolved before the comparison. The server reads the key and never writes it,
+  it must be at least 32 bytes, and its debug output is redacted.
   `test:lib::hardening::tests::key_inside_the_data_or_secrets_directory_is_refused`
+  `test:lib::hardening::tests::key_location_check_sees_through_dotdot_and_relative_paths`
+  `test:lib::hardening::tests::key_location_check_sees_through_symlinks`
+  `test:lib::hardening::tests::short_master_keys_are_refused`
   `test:lib::hardening::tests::master_key_debug_output_is_redacted`
 - `stoa doctor --hardening` reports permission and backup findings with a
   remedy, and prints nothing when none apply.
