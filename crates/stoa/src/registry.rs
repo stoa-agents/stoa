@@ -590,8 +590,17 @@ fn read_seed_file(path: Option<&Path>, skipped: &mut Vec<String>) -> Vec<Value> 
             return Vec::new();
         }
     };
+    // Parse errors can quote the offending value, so only the position is kept.
     serde_json::from_str::<Vec<Value>>(&text).unwrap_or_else(|e| {
-        skip(skipped, format!("file {}: {e}", path.display()));
+        skip(
+            skipped,
+            format!(
+                "file {}: not a JSON array (line {}, column {})",
+                path.display(),
+                e.line(),
+                e.column()
+            ),
+        );
         Vec::new()
     })
 }
@@ -687,8 +696,8 @@ pub fn seed(db: &Db, config: &Config) -> anyhow::Result<Vec<String>> {
         for entry in read_seed_file(config.static_keys_file.as_deref(), &mut skipped) {
             let k: StaticKey = match serde_json::from_value(entry) {
                 Ok(k) => k,
-                Err(e) => {
-                    skip(&mut skipped, format!("static key: {e}"));
+                Err(_) => {
+                    skip(&mut skipped, "static key: entry does not match the expected fields".into());
                     continue;
                 }
             };
@@ -708,8 +717,8 @@ pub fn seed(db: &Db, config: &Config) -> anyhow::Result<Vec<String>> {
         for entry in read_seed_file(config.machine_clients_file.as_deref(), &mut skipped) {
             let c: MachineClient = match serde_json::from_value(entry) {
                 Ok(c) => c,
-                Err(e) => {
-                    skip(&mut skipped, format!("machine client: {e}"));
+                Err(_) => {
+                    skip(&mut skipped, "machine client: entry does not match the expected fields".into());
                     continue;
                 }
             };
@@ -1112,5 +1121,52 @@ mod tests {
         }
         seed(&db, &config).unwrap();
         assert!(db.active_redirect_patterns().unwrap().is_empty());
+    }
+
+    #[test]
+    fn seed_warnings_never_quote_input_values() {
+        let dir = std::env::temp_dir().join(format!("stoa-seed-quote-{}", random_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = dir.join("keys.json");
+        let clients = dir.join("clients.json");
+        // A bare string where an entry is expected, and a non-array file.
+        std::fs::write(&keys, r#"["plaintext-secret-key"]"#).unwrap();
+        std::fs::write(&clients, r#""plaintext-secret-client""#).unwrap();
+        let config = Config {
+            static_keys_file: Some(keys),
+            machine_clients_file: Some(clients),
+            ..Config::default()
+        };
+        let skipped = seed(&Db::open_memory().unwrap(), &config).unwrap();
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(
+            skipped.iter().all(|s| !s.contains("plaintext-secret")),
+            "{skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kind_that_already_has_rows_is_marked_and_not_imported() {
+        let db = Db::open_memory().unwrap();
+        let none = Config {
+            allowed_client_redirects: vec!["https://old.example.test/cb".into()],
+            ..Config::default()
+        };
+        seed(&db, &none).unwrap();
+        // Simulate an install from before the marker: rows, no marker.
+        db.conn()
+            .execute("DELETE FROM registry_seeded", [])
+            .unwrap();
+        let later = Config {
+            allowed_client_redirects: vec!["https://new.example.test/cb".into()],
+            ..Config::default()
+        };
+        seed(&db, &later).unwrap();
+        assert_eq!(
+            db.active_redirect_patterns().unwrap(),
+            vec!["https://old.example.test/cb".to_string()]
+        );
+        assert!(is_marked(&db.conn(), "redirect_patterns").unwrap());
     }
 }
