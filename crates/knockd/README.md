@@ -136,6 +136,21 @@ knockd doctor            # every inbox; --label L for one
 
 `examples/knockd.service` (systemd user unit) and `examples/example.knockd.plist` (launchd agent) use placeholder paths. `scripts/lint-services.sh` validates them in a container and runs in CI; `scripts/lint-services.sh --self-test` shows the lint rejects a broken copy. On Windows see the install script above.
 
+### stoa as a launchd agent (macOS)
+
+`examples/example.stoa.plist` runs `stoa` itself as a per-user LaunchAgent. **It is untested on macOS hardware.** Reports from anyone who runs it are welcome.
+
+- Install: copy it to `~/Library/LaunchAgents/`, replace every `/path/to` and example value, then load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/example.stoa.plist`. Restart it with `launchctl kickstart -k gui/$(id -u)/example.stoa`.
+- Check: `/usr/local/bin/stoa healthcheck`, run with the same `STOA_*` values as the plist, should succeed.
+- Remove: `launchctl bootout gui/$(id -u)/example.stoa`, then delete the plist.
+- Logs: the paths in `StandardOutPath` and `StandardErrorPath`. Read them with `tail -f`.
+- Gotchas:
+  - launchd does not read your shell profile, so `PATH` is minimal. Use absolute paths everywhere, including `ProgramArguments`.
+  - Every variable Stoa needs must be in `EnvironmentVariables`. Exporting it in your shell has no effect.
+  - `WorkingDirectory` and the data and secrets directories must exist and be readable by your user.
+  - An unsigned binary downloaded from the internet may be blocked by Gatekeeper. If so, remove the quarantine flag with `xattr -d com.apple.quarantine /path/to/stoa`, only after you have checked where the binary came from.
+  - After editing the plist, run `bootout` and then `bootstrap` again. `kickstart` does not reread it.
+
 ## Notes
 
 - **Label ownership.** stoa binds a label to the principal **and** the OAuth client. Only knockd's own client can subscribe to its label or read it. Anyone with `knock.send` can knock it.
