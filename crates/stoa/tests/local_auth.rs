@@ -51,6 +51,8 @@ async fn spawn_local(configure: impl FnOnce(&mut Config, &Path)) -> LocalHarness
             client_id: "test-client".into(),
             client_name: Some("Synthetic Test Client".into()),
             redirect_uris: vec![REDIRECT_URI.into()],
+            token_endpoint_auth_method: "none".into(),
+            secret_sha256: None,
         })
         .unwrap();
     let router: Router = build_router(state.clone());
@@ -726,6 +728,33 @@ async fn local_scope_intersection_no_implicit_admin_or_approvals() {
         .await;
     assert_eq!(status, 303);
     assert!(loc.contains("error=access_denied"), "{loc}");
+
+    // stoa.admin may be stored on an account (admin UI sign-in) but OAuth
+    // never grants it, requested or not, and the token cannot call admin tools.
+    h.add_account("ui-admin", &["opencode.use", "stoa.admin"]);
+    let (status, loc) = h.login_code("ui-admin", PASSWORD, Some("stoa.admin")).await;
+    assert_eq!(status, 303);
+    assert!(loc.contains("error=access_denied"), "{loc}");
+    for scope in [None, Some("opencode.use stoa.admin")] {
+        let (status, body, _) = h.full_login("ui-admin", PASSWORD, scope).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["scope"], "opencode.use", "{scope:?}");
+        let access = body["access_token"].as_str().unwrap();
+        let call = h
+            .client
+            .post(format!("{}/mcp", h.base))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", format!("Bearer {access}"))
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "admin.create_static_key", "arguments": {"name": "x", "scopes": ["opencode.use"]}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call.status().as_u16(), 403, "{scope:?}");
+    }
 
     // CLI scope validation rejects approvals.answer.
     assert!(local_auth::allowed_local_scopes(&["approvals.answer".into()]).is_err());

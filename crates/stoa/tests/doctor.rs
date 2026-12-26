@@ -335,6 +335,58 @@ async fn failing_override_output_omits_credentials_and_query() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn the_openbot_policy_probe_reports_the_database_as_its_source() {
+    let dir = temp_dir("openbot-policy");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let vars_for = |data: &std::path::Path| vars(&[("STOA_DATA_DIR", data.to_str().unwrap())]);
+
+    // Before any start the policy tables do not exist yet: still a database
+    // source, and doctor creates nothing.
+    let report = run(lookup(vars_for(&data))).await;
+    let probe = report
+        .probes
+        .iter()
+        .find(|p| p.id == "openbot_policy")
+        .unwrap();
+    assert_eq!(probe.status, Status::Ok);
+    assert!(
+        probe.detail.contains("source: database"),
+        "{}",
+        probe.detail
+    );
+
+    // A pinned host in the database is reported, and nothing is seeded from a file.
+    // The tables are the OpenBot module's own, so write them directly: this
+    // test must build without the openbot feature.
+    let conn = rusqlite::Connection::open(data.join("stoa.sqlite")).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE openbot_hosts(host_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+           required INTEGER NOT NULL DEFAULT 1, updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL);
+         CREATE TABLE openbot_grants(host_id TEXT NOT NULL, client_id TEXT NOT NULL,
+           operations TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL,
+           PRIMARY KEY(host_id, client_id));
+         INSERT INTO openbot_hosts VALUES('one', '{}', 1, 'ops', 1);",
+        "e".repeat(64)
+    ))
+    .unwrap();
+    drop(conn);
+    let report = run(lookup(vars_for(&data))).await;
+    let probe = report
+        .probes
+        .iter()
+        .find(|p| p.id == "openbot_policy")
+        .unwrap();
+    assert!(
+        probe.detail.contains("1 pinned host(s)"),
+        "{}",
+        probe.detail
+    );
+    assert!(!probe.detail.contains("seeded"), "{}", probe.detail);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Seed the database under `data` as start-up does, with the given environment.
 fn seed_db(data: &std::path::Path, env: &[(&str, &str)]) {
     std::fs::create_dir_all(data).unwrap();

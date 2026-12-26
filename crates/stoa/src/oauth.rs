@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::{
@@ -185,20 +186,30 @@ pub async fn register(
             );
         }
     }
-    if let Some(m) = &req.token_endpoint_auth_method
-        && m != "none"
-    {
+    let method = req
+        .token_endpoint_auth_method
+        .clone()
+        .unwrap_or_else(|| "none".to_string());
+    if !matches!(
+        method.as_str(),
+        "none" | "client_secret_post" | "client_secret_basic"
+    ) {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
-            "only public clients (token_endpoint_auth_method=none, PKCE) can register",
+            "token_endpoint_auth_method must be none, client_secret_post or client_secret_basic",
         );
     }
+    // A confidential client gets a high-entropy secret, shown once; only its
+    // SHA-256 is stored. Public clients have no secret and rely on PKCE.
+    let client_secret = (method != "none").then(|| format!("stoa_s_{}", random_token(32)));
     let client_id = format!("stoa_{}", random_token(24));
     let client = OAuthClient {
         client_id: client_id.clone(),
         client_name: req.client_name.clone(),
         redirect_uris: req.redirect_uris.clone(),
+        token_endpoint_auth_method: method.clone(),
+        secret_sha256: client_secret.as_deref().map(sha256_hex),
     };
     if let Err(e) = state.db.insert_client(&client) {
         tracing::error!("client insert failed: {e}");
@@ -208,19 +219,64 @@ pub async fn register(
             "registration failed",
         );
     }
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "client_id": client_id,
-            "client_name": req.client_name,
-            "redirect_uris": req.redirect_uris,
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "token_endpoint_auth_method": "none",
-            "client_id_issued_at": now_secs(),
-        })),
+    let mut body = json!({
+        "client_id": client_id,
+        "client_name": req.client_name,
+        "redirect_uris": req.redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": method,
+        "client_id_issued_at": now_secs(),
+    });
+    if let Some(secret) = client_secret {
+        body["client_secret"] = json!(secret);
+        body["client_secret_expires_at"] = json!(0);
+    }
+    // The response carries the secret: never cache it.
+    with_no_store((StatusCode::CREATED, Json(body)).into_response())
+}
+
+/// Client authentication at the token endpoint (RFC 6749 section 2.3.1) for
+/// the authorization-code and refresh grants. A public client (no stored
+/// secret) passes; a confidential client must present its secret through the
+/// method it registered, compared in constant time against the stored hash.
+fn client_authenticated(
+    client: &OAuthClient,
+    basic: Option<&(String, String)>,
+    form_secret: Option<&str>,
+) -> bool {
+    let Some(stored) = client.secret_sha256.as_deref() else {
+        return true;
+    };
+    let presented = match client.token_endpoint_auth_method.as_str() {
+        "client_secret_basic" => basic
+            .filter(|(id, _)| id == &client.client_id)
+            .map(|(_, secret)| secret.as_str()),
+        _ => form_secret,
+    };
+    presented.is_some_and(|secret| ct_eq(&sha256_hex(secret), stored))
+}
+
+fn invalid_client() -> Response {
+    oauth_error(
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "client authentication failed",
     )
-        .into_response()
+}
+
+/// The `client_id`/`secret` pair of an HTTP Basic `Authorization` header.
+fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
+    use base64::Engine;
+    let b64 = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let s = String::from_utf8(decoded).ok()?;
+    let (id, secret) = s.split_once(':')?;
+    Some((id.to_string(), secret.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -418,6 +474,64 @@ fn generic_invalid_credentials() -> Response {
     ))
 }
 
+/// Why a username and password did not sign in. Callers map each case to
+/// their own response.
+pub(crate) enum LocalSignInError {
+    RateLimited,
+    Invalid,
+    Server,
+}
+
+/// Rate limit, verify the password and check the account is active. Shared
+/// by the OAuth local sign-in and the admin UI sign-in. Callers check the
+/// transport and origin first.
+pub(crate) async fn verify_local_sign_in(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    username: &str,
+    password: &str,
+) -> Result<crate::db::LocalAccount, LocalSignInError> {
+    let cfg = &state.config;
+    let usernames_key: String = username
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .take(64)
+        .collect();
+    let client_key = client_ip_key(cfg, headers, peer);
+    let ip_key = format!("ip:{client_key}");
+    let identity_key = format!("id:{client_key}|{usernames_key}");
+    if !state.local_auth.limiter.reserve(&ip_key, &identity_key) {
+        return Err(LocalSignInError::RateLimited);
+    }
+    let account = match normalize_username(username) {
+        Ok(name) => match state.db.get_local_account(&name) {
+            Ok(acct) => acct,
+            Err(e) => {
+                tracing::error!("local account lookup failed: {e}");
+                return Err(LocalSignInError::Server);
+            }
+        },
+        Err(_) => None,
+    };
+    let password_ok = match &account {
+        Some(acct) => verify_password_async(password.to_string(), acct.password_hash.clone()).await,
+        None => {
+            dummy_verify_async(password.to_string()).await;
+            false
+        }
+    };
+    // The attempt was already reserved before Argon2 work; its failure
+    // count remains until expiry or a successful login for this identity.
+    let now = now_secs();
+    let acct = account
+        .filter(|a| password_ok && a.is_active(now))
+        .ok_or(LocalSignInError::Invalid)?;
+    state.local_auth.limiter.record_success(&identity_key);
+    Ok(acct)
+}
+
 /// Local username/password sign-in. POST only (credentials are never accepted
 /// in a URL/query string); requires the pending auth CSRF token, a same-origin
 /// Origin/Referer, and the trusted-proxy/TLS transport guard.
@@ -462,62 +576,31 @@ pub async fn local_login(
         let _ = state.db.delete_pending(&pending.id);
         return with_no_store(redirect_with_error(&pending, "access_denied"));
     }
-    let usernames_key: String = form
-        .username
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .take(64)
-        .collect();
-    let client_key = client_ip_key(cfg, &headers, peer);
-    let ip_key = format!("ip:{client_key}");
-    let identity_key = format!("id:{client_key}|{usernames_key}");
-    if !state.local_auth.limiter.reserve(&ip_key, &identity_key) {
-        let mut resp = oauth_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many sign-in attempts; try again later",
-        );
-        if let Ok(value) =
-            header::HeaderValue::from_str(&cfg.local_auth_window_secs.max(1).to_string())
-        {
-            resp.headers_mut().insert(header::RETRY_AFTER, value);
-        }
-        return with_no_store(resp);
-    }
-    let normalized = normalize_username(&form.username);
-    let account = match &normalized {
-        Ok(name) => match state.db.get_local_account(name) {
+    let acct =
+        match verify_local_sign_in(&state, &headers, peer, &form.username, &form.password).await {
             Ok(acct) => acct,
-            Err(e) => {
-                tracing::error!("local account lookup failed: {e}");
+            Err(LocalSignInError::RateLimited) => {
+                let mut resp = oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many sign-in attempts; try again later",
+                );
+                if let Ok(value) =
+                    header::HeaderValue::from_str(&cfg.local_auth_window_secs.max(1).to_string())
+                {
+                    resp.headers_mut().insert(header::RETRY_AFTER, value);
+                }
+                return with_no_store(resp);
+            }
+            Err(LocalSignInError::Server) => {
                 return with_no_store(oauth_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
                     "sign-in failed",
                 ));
             }
-        },
-        Err(_) => None,
-    };
-    let password_ok = match &account {
-        Some(acct) => {
-            verify_password_async(form.password.clone(), acct.password_hash.clone()).await
-        }
-        None => {
-            dummy_verify_async(form.password.clone()).await;
-            false
-        }
-    };
-    let account_ok = account
-        .as_ref()
-        .is_some_and(|a| password_ok && a.is_active(now_secs()));
-    let Some(acct) = account.filter(|_| account_ok) else {
-        // The attempt was already reserved before Argon2 work; its failure
-        // count remains until expiry or a successful login for this identity.
-        return generic_invalid_credentials();
-    };
-    state.local_auth.limiter.record_success(&identity_key);
+            Err(LocalSignInError::Invalid) => return generic_invalid_credentials(),
+        };
     let granted = local_grant_scopes(&pending.requested_scopes, &acct.allowed_scopes);
     if granted.is_empty() {
         let _ = state.db.delete_pending(&pending.id);
@@ -965,22 +1048,14 @@ pub async fn token(
         );
     }
     // client_secret_basic support
+    let basic = basic_credentials(&headers);
     let mut client_id = form.client_id.clone();
     let mut client_secret = form.client_secret.clone();
     if client_id.is_none()
-        && let Some(auth) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        && let Some(b64) = auth.strip_prefix("Basic ")
+        && let Some((id, secret)) = &basic
     {
-        use base64::Engine;
-        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
-            && let Ok(s) = String::from_utf8(decoded)
-            && let Some((id, secret)) = s.split_once(':')
-        {
-            client_id = Some(id.to_string());
-            client_secret = Some(secret.to_string());
-        }
+        client_id = Some(id.clone());
+        client_secret = Some(secret.clone());
     }
     match form.grant_type.as_str() {
         "authorization_code" => {
@@ -1008,6 +1083,12 @@ pub async fn token(
                     "invalid_grant",
                     "client_id mismatch",
                 );
+            }
+            let Ok(Some(client)) = state.db.get_client(&record.client_id) else {
+                return invalid_client();
+            };
+            if !client_authenticated(&client, basic.as_ref(), form.client_secret.as_deref()) {
+                return invalid_client();
             }
             if form.redirect_uri.as_deref() != Some(record.redirect_uri.as_str()) {
                 return oauth_error(
@@ -1077,6 +1158,12 @@ pub async fn token(
                     "invalid_grant",
                     "client_id mismatch",
                 );
+            }
+            let Ok(Some(client)) = state.db.get_client(&record.client_id) else {
+                return invalid_client();
+            };
+            if !client_authenticated(&client, basic.as_ref(), form.client_secret.as_deref()) {
+                return invalid_client();
             }
             let local = match (record.local_account.as_deref(), record.local_token_version) {
                 (Some(acct), Some(version)) => {
