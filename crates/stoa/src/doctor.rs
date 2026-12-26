@@ -187,18 +187,34 @@ async fn probe_issuer(client: &reqwest::Client, issuer: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// A configured URL as shown in doctor output: no credentials, query or
+/// fragment, which may carry secrets.
+fn display_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "(invalid URL)".to_string(),
+    }
+}
+
 /// Probe an explicit upstream endpoint. Any HTTP answer counts as reachable,
 /// except a 404 or a 5xx, which means the configured URL does not serve the
 /// endpoint. A transport error (refused, timeout, bad TLS) fails.
 async fn probe_endpoint(client: &reqwest::Client, url: &str) -> Result<(), String> {
+    let shown = display_url(url);
     let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("{url}: {}", e.without_url()))?;
+        .map_err(|e| format!("{shown}: {}", e.without_url()))?;
     let status = resp.status();
     if status.is_server_error() || status.as_u16() == 404 {
-        return Err(format!("{url}: answered HTTP {status}"));
+        return Err(format!("{shown}: answered HTTP {status}"));
     }
     Ok(())
 }
@@ -383,7 +399,7 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
                 if let Some(urls) = &overrides {
                     for url in urls {
                         match probe_endpoint(&client, url).await {
-                            Ok(()) => checked.push(url.clone()),
+                            Ok(()) => checked.push(display_url(url)),
                             Err(e) => failures.push(e),
                         }
                     }

@@ -262,3 +262,55 @@ async fn without_overrides_the_issuer_probe_still_uses_discovery() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_partial_override_still_uses_discovery_and_does_not_leak_credentials() {
+    let dir = temp_dir("partial-override");
+    let (base, seen) = spawn_server(&[("/.well-known/openid-configuration", 200, DISCOVERY)]).await;
+    // Only the authorize URL is set, so the facade still runs discovery.
+    let authorize = format!("{base}/authorize?client_secret=hunter2");
+    let report = run(lookup(vars(&[
+        ("STOA_DATA_DIR", dir.join("data").to_str().unwrap()),
+        ("STOA_UPSTREAM_ISSUER", base.as_str()),
+        ("STOA_UPSTREAM_CLIENT_ID", "stoa"),
+        ("STOA_UPSTREAM_AUTHORIZE_URL", authorize.as_str()),
+    ])))
+    .await;
+    assert_eq!(
+        issuer_probe(&report).status,
+        Status::Ok,
+        "{}",
+        report.to_text()
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["/.well-known/openid-configuration"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failing_override_output_omits_credentials_and_query() {
+    let dir = temp_dir("override-redact");
+    let (base, _seen) = spawn_server(&[("/authorize", 200, "")]).await;
+    let authorize = format!("{base}/authorize");
+    let host = base.trim_start_matches("http://");
+    let token = format!("http://user:hunter2@{host}/token?client_secret=hunter2");
+    let report = run(lookup(vars(&[
+        ("STOA_DATA_DIR", dir.join("data").to_str().unwrap()),
+        ("STOA_UPSTREAM_ISSUER", base.as_str()),
+        ("STOA_UPSTREAM_CLIENT_ID", "stoa"),
+        ("STOA_UPSTREAM_AUTHORIZE_URL", authorize.as_str()),
+        ("STOA_UPSTREAM_TOKEN_URL", token.as_str()),
+    ])))
+    .await;
+    let issuer = issuer_probe(&report);
+    assert_eq!(issuer.status, Status::Fail, "{}", report.to_text());
+    assert!(issuer.detail.contains("/token"), "{}", issuer.detail);
+    assert!(
+        !report.to_text().contains("hunter2"),
+        "{}",
+        report.to_text()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
