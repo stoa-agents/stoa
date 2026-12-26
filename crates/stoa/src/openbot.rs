@@ -7416,29 +7416,35 @@ for await(const line of lines) {
         wait_until(|| !peers.lock().unwrap().is_empty(), "watch connection").await;
 
         let args = json!({"agentId": null, "kind": null, "offset": 0, "limit": 30});
-        let call = |module: &OpenBotModule, client: &'static str| {
-            module.run_operation(Some(client), "list_attention", "one", args.clone())
-        };
+        async fn call(
+            module: &OpenBotModule,
+            client: &str,
+            args: &Value,
+        ) -> Result<Value, OpenBotError> {
+            module
+                .run_operation(Some(client), "list_attention", "one", args.clone())
+                .await
+        }
         // Pinned but never granted: default deny, nothing sent.
-        let err = call(&module, "client-a").await.unwrap_err();
+        let err = call(&module, "client-a", &args).await.unwrap_err();
         assert!(matches!(err, OpenBotError::Refused(_)), "{err}");
         assert!(fallback.calls.lock().unwrap().is_empty());
 
         set_grant(&db, "admin", "one", "client-a", Some(&json!({"inspect": true}))).unwrap();
-        call(&module, "client-a").await.unwrap();
+        call(&module, "client-a", &args).await.unwrap();
         assert_eq!(fallback.calls.lock().unwrap().len(), 1);
         // Another client is not affected by client-a's grant.
-        assert!(call(&module, "client-b").await.is_err());
+        assert!(call(&module, "client-b", &args).await.is_err());
 
         set_grant(&db, "admin", "one", "client-a", None).unwrap();
-        assert!(call(&module, "client-a").await.is_err());
+        assert!(call(&module, "client-a", &args).await.is_err());
         assert_eq!(fallback.calls.lock().unwrap().len(), 1);
 
         // Unpinned: even a '*' grant written earlier is gone with the host.
         set_grant(&db, "admin", "one", "*", Some(&json!({"inspect": true}))).unwrap();
-        call(&module, "client-b").await.unwrap();
+        call(&module, "client-b", &args).await.unwrap();
         set_host(&db, "admin", "one", None).unwrap();
-        let err = call(&module, "client-b").await.unwrap_err();
+        let err = call(&module, "client-b", &args).await.unwrap_err();
         assert!(err.to_string().contains("not pinned"), "{err}");
         assert_eq!(fallback.calls.lock().unwrap().len(), 2);
 
