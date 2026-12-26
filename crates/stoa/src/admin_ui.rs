@@ -3,9 +3,11 @@
 //! every change calls the same `registry::` functions as the `admin.*`
 //! tools.
 //!
-//! Sign-in exchanges a credential that holds `stoa.admin` (an admin key or an
-//! access token) for a short-lived in-memory session cookie. The credential is
-//! never stored or rendered. Mutating requests need the session, a same-origin
+//! Sign-in exchanges a credential that holds `stoa.admin` for a short-lived
+//! in-memory session cookie. The credential is never stored or rendered.
+//! Credentials are an admin key, an access token (pasted), or a local account
+//! holding `stoa.admin` (username and password, when local sign-in is
+//! enabled). Mutating requests need the session, a same-origin
 //! `Origin`/`Referer`, and the session's CSRF token.
 
 use std::collections::HashMap;
@@ -23,6 +25,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::{AuthContext, SCOPE_STOA_ADMIN};
 use crate::local_auth::{PeerAddr, check_origin, check_transport, client_ip_key};
+use crate::oauth::{LocalSignInError, verify_local_sign_in};
 use crate::opencode::OcError;
 use crate::registry::{self, RegistryKind};
 use crate::util::{ct_eq, html_escape as esc, iso8601_utc, now_secs, random_token, sha256_hex};
@@ -35,6 +38,12 @@ const MAX_SESSIONS: usize = 64;
 /// credential that signed in ends the session.
 enum Recheck {
     StaticKey(String),
+    /// A local account: the session ends when the account is disabled,
+    /// expires, is reset (token version changes) or loses `stoa.admin`.
+    Local {
+        username: String,
+        version: i64,
+    },
     /// Access tokens are bounded by the session lifetime.
     None,
 }
@@ -125,6 +134,16 @@ impl AppState {
                         })
                     })
                     .unwrap_or(false),
+                Recheck::Local { username, version } => self
+                    .db
+                    .get_local_account(username)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| {
+                        a.is_active(now)
+                            && a.token_version == *version
+                            && a.allowed_scopes.iter().any(|s| s == SCOPE_STOA_ADMIN)
+                    }),
                 Recheck::None => true,
             },
             _ => false,
@@ -443,13 +462,23 @@ fn registries_body(state: &AppState, csrf: &str) -> String {
     b
 }
 
-fn login_page(msg: Option<&str>) -> String {
+fn login_page(msg: Option<&str>, local: bool) -> String {
+    let local_form = if local {
+        "<h3>Local account</h3><p>Sign in with a local account that holds <code>stoa.admin</code>.</p>\
+         <form method=\"post\" action=\"/admin/login/local\"><p><label>Username <input type=\"text\" name=\"username\" \
+         autocomplete=\"username\" required></label></p><p><label>Password <input type=\"password\" name=\"password\" \
+         autocomplete=\"current-password\" required></label></p><button>Sign in</button></form>\
+         <h3>Access token or admin key</h3>"
+    } else {
+        ""
+    };
     layout(
         None,
         "Sign in",
         &format!(
-            "{}<p>Paste a credential that holds <code>stoa.admin</code>: an admin key or an access token. \
-             It is exchanged for a session and not stored.</p>\
+            "{}{local_form}<p>Paste a credential that holds <code>stoa.admin</code>: an admin key or an access token. \
+             It is exchanged for a session and not stored. A session from a pasted access token lasts at most an hour \
+             and is not re-checked against revocation.</p>\
              <form method=\"post\" action=\"/admin/login\"><input type=\"password\" name=\"credential\" \
              autocomplete=\"off\" required> <button>Sign in</button></form>",
             msg.map(|m| format!("<p class=\"err\">{}</p>", esc(m)))
@@ -525,7 +554,10 @@ pub async fn login_form(
     if state.config.auth_disabled {
         return text_error(StatusCode::NOT_FOUND, "the admin UI needs authentication");
     }
-    page_response(StatusCode::OK, login_page(None))
+    page_response(
+        StatusCode::OK,
+        login_page(None, state.config.local_auth_enabled),
+    )
 }
 
 #[derive(Deserialize)]
@@ -561,19 +593,95 @@ pub async fn login(
     let Some(ctx) = crate::authenticate(&state, credential).await else {
         return page_response(
             StatusCode::UNAUTHORIZED,
-            login_page(Some("invalid credential")),
+            login_page(Some("invalid credential"), state.config.local_auth_enabled),
         );
     };
     if !ctx.has(SCOPE_STOA_ADMIN) {
         return page_response(
             StatusCode::FORBIDDEN,
-            login_page(Some("this credential does not hold stoa.admin")),
+            login_page(
+                Some("this credential does not hold stoa.admin"),
+                state.config.local_auth_enabled,
+            ),
         );
     }
     let recheck = match (ctx.issuer.as_str(), ctx.subject.strip_prefix("static:")) {
         ("static", Some(name)) => Recheck::StaticKey(name.to_string()),
         _ => Recheck::None,
     };
+    start_session(&state, &headers, peer, ctx, recheck)
+}
+
+#[derive(Deserialize)]
+pub struct LocalLoginForm {
+    username: String,
+    password: String,
+}
+
+/// Sign-in with a local account. The account must hold `stoa.admin`; the
+/// same rate limit, password check and account state as the OAuth local
+/// sign-in apply (see `verify_local_sign_in`).
+pub async fn local_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    PeerAddr(peer): PeerAddr,
+    Form(form): Form<LocalLoginForm>,
+) -> Response {
+    if state.config.auth_disabled || !state.config.local_auth_enabled {
+        return text_error(StatusCode::NOT_FOUND, "local sign-in is not enabled");
+    }
+    if let Some(r) = guard(&state, &headers, peer, true) {
+        return r;
+    }
+    if let Err(e) = check_transport(&state.config, &headers, peer) {
+        return text_error(StatusCode::FORBIDDEN, e.description());
+    }
+    let account =
+        match verify_local_sign_in(&state, &headers, peer, &form.username, &form.password).await {
+            Ok(a) => a,
+            Err(LocalSignInError::RateLimited) => {
+                return text_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many sign-in attempts; try again later",
+                );
+            }
+            Err(LocalSignInError::Invalid) => {
+                return page_response(
+                    StatusCode::UNAUTHORIZED,
+                    login_page(Some("invalid username or password"), true),
+                );
+            }
+            Err(LocalSignInError::Server) => {
+                return text_error(StatusCode::INTERNAL_SERVER_ERROR, "sign-in failed");
+            }
+        };
+    if !account.allowed_scopes.iter().any(|s| s == SCOPE_STOA_ADMIN) {
+        return page_response(
+            StatusCode::FORBIDDEN,
+            login_page(Some("this account does not hold stoa.admin"), true),
+        );
+    }
+    let ctx = AuthContext {
+        subject: format!("local:{}", account.username),
+        client_id: None,
+        scopes: vec![SCOPE_STOA_ADMIN.to_string()],
+        issuer: state.config.base_url.clone(),
+    };
+    let recheck = Recheck::Local {
+        username: account.username,
+        version: account.token_version,
+    };
+    start_session(&state, &headers, peer, ctx, recheck)
+}
+
+/// Create the session for a verified credential and set its cookie.
+fn start_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    ctx: AuthContext,
+    recheck: Recheck,
+) -> Response {
     let id = random_token(32);
     let csrf = random_token(24);
     {
@@ -599,7 +707,7 @@ pub async fn login(
             },
         );
     }
-    let secure = check_transport(&state.config, &headers, peer).is_ok_and(|s| s == "https");
+    let secure = check_transport(&state.config, headers, peer).is_ok_and(|s| s == "https");
     let mut resp = Redirect::to("/admin").into_response();
     let cookie = format!(
         "{COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age={SESSION_SECS}{}",

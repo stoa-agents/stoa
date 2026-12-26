@@ -77,6 +77,17 @@ check (`cargo test -p stoa --test docs`).
   `test:admin_ui::admin_pages_refuse_without_a_session`
   `test:admin_ui::sign_in_requires_stoa_admin`
   `test:admin_ui::session_ends_when_its_key_is_disabled`
+- Admin UI sign-in with a local account needs `stoa.admin` on that account, a
+  same-origin request and the local sign-in rate limit, and only when local
+  sign-in is enabled. The session ends on the next request once the account is
+  disabled, expires, is reset, or loses `stoa.admin`.
+  `test:admin_ui::local_admin_signs_in_without_a_token`
+  `test:admin_ui::local_admin_sign_in_rejects_what_it_should`
+  `test:admin_ui::local_admin_sign_in_is_rate_limited`
+  `test:admin_ui::local_admin_session_ends_when_the_account_loses_access`
+- `stoa.admin` can be listed for a local account, but an OAuth request never
+  grants it.
+  `test:lib::local_auth::tests::stoa_admin_is_storable_but_never_oauth_granted`
 - Every admin UI change needs a same-origin request and the session's CSRF
   token; the pages load no script or external asset and the session cookie is
   HttpOnly and SameSite=Strict.
@@ -128,6 +139,9 @@ These are advice, not claims.
   timeout of the live database.
 - The MCP library echoes tool results, including a one-time webhook secret,
   when logging at trace level. Keep production at debug or below.
+- A session from a pasted access token lasts at most an hour and is not
+  re-checked against revocation. Prefer a local account or an admin key, whose
+  sessions end when the account or key is disabled.
 - Keep one admin key as break-glass. Local accounts and IdP claims are not
   counted when Stoa protects the last admin; `stoa admin-key-add` on the host
   is the recovery path.

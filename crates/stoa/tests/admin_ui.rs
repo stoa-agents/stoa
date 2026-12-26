@@ -3,12 +3,13 @@
 #![cfg(feature = "knock")]
 mod common;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use stoa::config::Config;
-use stoa::{AppState, build_router};
+use stoa::{AppState, build_router, local_auth};
 
 const ROOT: &str = "root-key-0123456789abcdef"; // stoa.admin only
 const AGENT: &str = "agent-key-0123456789abcdef"; // opencode.use
@@ -26,9 +27,16 @@ struct Harness {
     base: String,
     client: reqwest::Client,
     dir: PathBuf,
+    state: Arc<AppState>,
 }
 
+const LOCAL_PASSWORD: &str = "synthetic-admin-password";
+
 async fn spawn() -> Harness {
+    spawn_with(|_| {}).await
+}
+
+async fn spawn_with(configure: impl FnOnce(&mut Config)) -> Harness {
     let dir = std::env::temp_dir().join(format!("stoa-admin-ui-{}", common::rand_suffix()));
     std::fs::create_dir_all(dir.join("data")).unwrap();
     std::fs::create_dir_all(dir.join("secrets")).unwrap();
@@ -42,7 +50,7 @@ async fn spawn() -> Harness {
     std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let config = Config {
+    let mut config = Config {
         data_dir: dir.join("data"),
         secrets_dir: Some(dir.join("secrets")),
         static_keys_file: Some(dir.join("secrets/static-keys.json")),
@@ -52,7 +60,9 @@ async fn spawn() -> Harness {
         allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
         ..Config::default()
     };
-    let router = build_router(AppState::new(config).unwrap());
+    configure(&mut config);
+    let state = AppState::new(config).unwrap();
+    let router = build_router(state.clone());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -68,6 +78,7 @@ async fn spawn() -> Harness {
             .build()
             .unwrap(),
         dir,
+        state,
     }
 }
 
@@ -123,20 +134,36 @@ impl Harness {
     async fn login(&self, credential: &str) -> Browser {
         let resp = self.login_raw(credential, Some(&self.base)).await;
         assert_eq!(resp.status().as_u16(), 303, "sign-in failed");
-        let set = resp
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert!(
-            set.contains("HttpOnly") && set.contains("SameSite=Strict"),
-            "{set}"
-        );
-        Browser {
-            cookie: set.split(';').next().unwrap().to_string(),
+        browser_of(resp)
+    }
+
+    async fn local_login_raw(
+        &self,
+        username: &str,
+        password: &str,
+        origin: Option<&str>,
+    ) -> reqwest::Response {
+        let mut req = self
+            .client
+            .post(format!("{}/admin/login/local", self.base))
+            .form(&[("username", username), ("password", password)]);
+        if let Some(o) = origin {
+            req = req.header("origin", o);
         }
+        req.send().await.unwrap()
+    }
+
+    /// Create a local account holding exactly `scopes`, with a known password.
+    fn add_local_account(&self, username: &str, scopes: &[&str]) {
+        let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+        let scopes = local_auth::allowed_local_scopes(&scopes).unwrap();
+        let hash = local_auth::hash_password(LOCAL_PASSWORD).unwrap();
+        assert!(
+            self.state
+                .db
+                .insert_local_account(username, &hash, &scopes, None)
+                .unwrap()
+        );
     }
 
     async fn get(&self, b: Option<&Browser>, path: &str) -> (u16, Option<String>, String) {
@@ -183,6 +210,23 @@ impl Harness {
             .get("location")
             .map(|v| v.to_str().unwrap().to_string());
         (status, loc, resp.text().await.unwrap())
+    }
+}
+
+fn browser_of(resp: reqwest::Response) -> Browser {
+    let set = resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+        "{set}"
+    );
+    Browser {
+        cookie: set.split(';').next().unwrap().to_string(),
     }
 }
 
@@ -720,6 +764,7 @@ async fn module_state_survives_a_restart() {
         base,
         client: reqwest::Client::new(),
         dir: h.dir.join("unused"),
+        state: h.state.clone(),
     };
     assert!(
         !h2.names(KNOCKER)
@@ -727,4 +772,124 @@ async fn module_state_survives_a_restart() {
             .iter()
             .any(|n| n.starts_with("knock."))
     );
+}
+
+#[tokio::test]
+async fn local_admin_signs_in_without_a_token() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    let (_, _, login) = h.get(None, "/admin/login").await;
+    assert!(login.contains("action=\"/admin/login/local\""), "{login}");
+    let b = browser_of(
+        h.local_login_raw("ada", LOCAL_PASSWORD, Some(&h.base))
+            .await,
+    );
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 200);
+    assert_eq!(h.get(Some(&b), "/admin/registries").await.0, 200);
+    // Changes go through the same paths as with an admin key.
+    let csrf = h.csrf(&b).await;
+    let (status, ..) = h
+        .act(
+            &b,
+            Some(&h.base),
+            &csrf,
+            &[
+                ("action", "add_redirect_pattern"),
+                ("value", "https://app.example.test/cb"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 303);
+    let (_, _, html) = h.get(Some(&b), "/admin/registries").await;
+    assert!(html.contains("https://app.example.test/cb"));
+}
+
+#[tokio::test]
+async fn local_admin_sign_in_rejects_what_it_should() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    h.add_local_account("grace", &["opencode.use"]);
+    h.add_local_account("linus", &["stoa.admin"]);
+    assert!(h.state.db.set_local_disabled("linus", true).unwrap());
+    for (user, password, origin, want) in [
+        ("ada", "wrong-password", Some(h.base.as_str()), 401),
+        ("nobody", LOCAL_PASSWORD, Some(h.base.as_str()), 401),
+        ("linus", LOCAL_PASSWORD, Some(h.base.as_str()), 401),
+        ("grace", LOCAL_PASSWORD, Some(h.base.as_str()), 403),
+        ("ada", LOCAL_PASSWORD, None, 403),
+        ("ada", LOCAL_PASSWORD, Some("https://evil.example"), 403),
+    ] {
+        let resp = h.local_login_raw(user, password, origin).await;
+        assert_eq!(resp.status().as_u16(), want, "{user} with {origin:?}");
+        assert!(
+            resp.headers().get("set-cookie").is_none(),
+            "{user} with {origin:?} got a session"
+        );
+    }
+    // Local sign-in is off unless the server enables it.
+    let off = spawn().await;
+    let (_, _, login) = off.get(None, "/admin/login").await;
+    assert!(!login.contains("/admin/login/local"));
+    let resp = off
+        .local_login_raw("ada", LOCAL_PASSWORD, Some(&off.base))
+        .await;
+    assert_eq!(resp.status().as_u16(), 404);
+    assert!(resp.headers().get("set-cookie").is_none());
+}
+
+#[tokio::test]
+async fn local_admin_sign_in_is_rate_limited() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    let mut limited = false;
+    for _ in 0..20 {
+        let resp = h
+            .local_login_raw("ada", "wrong-password", Some(&h.base))
+            .await;
+        if resp.status().as_u16() == 429 {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "failed sign-ins were never limited");
+    // While limited, even the right password gets no session.
+    let resp = h
+        .local_login_raw("ada", LOCAL_PASSWORD, Some(&h.base))
+        .await;
+    assert_eq!(resp.status().as_u16(), 429);
+    assert!(resp.headers().get("set-cookie").is_none());
+}
+
+#[tokio::test]
+async fn local_admin_session_ends_when_the_account_loses_access() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    type Change = fn(&stoa::db::Db, &str);
+    let changes: [(&str, Change); 3] = [
+        ("disabled", |db, user| {
+            assert!(db.set_local_disabled(user, true).unwrap());
+        }),
+        ("expired", |db, user| {
+            assert!(db.set_local_expiry(user, Some(1)).unwrap());
+        }),
+        ("reset", |db, user| {
+            assert!(db.bump_local_token_version(user).unwrap());
+        }),
+    ];
+    for (i, (what, change)) in changes.into_iter().enumerate() {
+        let user = format!("user{i}");
+        h.add_local_account(&user, &["stoa.admin"]);
+        let b = browser_of(
+            h.local_login_raw(&user, LOCAL_PASSWORD, Some(&h.base))
+                .await,
+        );
+        assert_eq!(h.get(Some(&b), "/admin").await.0, 200, "{what}: before");
+        change(&h.state.db, &user);
+        // The next request ends the session: neither page renders.
+        assert_eq!(h.get(Some(&b), "/admin").await.0, 303, "{what}: after");
+        assert_eq!(
+            h.get(Some(&b), "/admin/registries").await.0,
+            303,
+            "{what}: after"
+        );
+    }
 }
