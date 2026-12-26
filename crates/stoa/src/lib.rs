@@ -15,6 +15,8 @@ pub mod krino;
 pub mod local_auth;
 #[cfg(feature = "muse")]
 pub mod muse_chat;
+#[cfg(feature = "knock")]
+pub mod muse_gadget;
 pub mod oauth;
 #[cfg(feature = "openbot")]
 pub mod openbot;
