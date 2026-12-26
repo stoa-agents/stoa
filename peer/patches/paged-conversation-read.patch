@@ -1,8 +1,8 @@
 diff --git a/peer/openbot-peer.mjs b/peer/openbot-peer.mjs
-index 0d92791..411aad7 100644
+index 0d92791..5faa2ce 100644
 --- a/peer/openbot-peer.mjs
 +++ b/peer/openbot-peer.mjs
-@@ -86895,6 +86895,69 @@ var visibleTypes = new Set([undefined, "agentMessage", "final_answer", "agent_at
+@@ -86895,6 +86895,77 @@ var visibleTypes = new Set([undefined, "agentMessage", "final_answer", "agent_at
  
  class Refusal extends Error {
  }
@@ -68,11 +68,19 @@ index 0d92791..411aad7 100644
 +    return tasks;
 +  return [...tasks, { id: null, title: null, state: null, updatedAt: last.createdAt ?? null, threadId: mainPage.threadId ?? null, main: true }];
 +}
++// A failed main-conversation read must not break listing the real threads.
++async function listThreadsWithMain(tasks, fetchMainPage) {
++  try {
++    return threadsWithMain(tasks, await fetchMainPage());
++  } catch {
++    return tasks;
++  }
++}
 +// LOCAL PATCH end: paged main-conversation read.
  function conversation5(snapshot, query) {
    if (snapshot.agentId !== query.agentId)
      throw new Refusal("wrong_agent");
-@@ -86956,7 +87019,7 @@ async function invoke(sdk, query, emit, signalEnd, serve) {
+@@ -86956,7 +87027,7 @@ async function invoke(sdk, query, emit, signalEnd, serve) {
    const request = async (method, path, decode, body = {}) => {
      const result = await peer.execute({ id: randomUUID(), type: "request", method, path, body, timeoutMs: 15000 });
      if (!result.ok || (result.status ?? 500) >= 400)
@@ -81,17 +89,17 @@ index 0d92791..411aad7 100644
      return decode(result.body);
    };
    try {
-@@ -87005,7 +87068,8 @@ async function callHost(sdk, request, support, query) {
+@@ -87005,7 +87076,8 @@ async function callHost(sdk, request, support, query) {
      const result = await sdk.threads(request, agentId);
      if (result.agentId !== agentId)
        throw new Refusal("wrong_agent");
 -    return { tasks: result.tasks.map(({ id, title, state, updatedAt, threadId }) => ({ id, title, state, updatedAt, threadId })) };
 +    const tasks = result.tasks.map(({ id, title, state, updatedAt, threadId }) => ({ id, title, state, updatedAt, threadId }));
-+    return { tasks: threadsWithMain(tasks, await sdk.mainPage(request, agentId)) };
++    return { tasks: await listThreadsWithMain(tasks, () => sdk.mainPage(request, agentId)) };
    }
    if (query.op === "read")
      return conversation5(await sdk.read(request, agentId, taskId), query);
-@@ -87082,7 +87146,8 @@ var sdk = {
+@@ -87082,7 +87154,8 @@ var sdk = {
      channels: teamChannelsApi(request, () => has("routines-once-v1"))
    }),
    threads: (request, agentId) => runTeamEffect(listAgentTasks(request, agentId)),
@@ -101,7 +109,7 @@ index 0d92791..411aad7 100644
    send: (request, { agentId, taskId, text, clientMessageId }) => taskId ? runTeamEffect(sendAgentTaskMessage(request, { agentId, taskId, text, clientMessageId })) : request("POST", TEAM_API_ROUTES.agent.messages(agentId), check2(isQueuedMessageReceipt), {
      text,
      clientMessageId,
-@@ -87138,7 +87203,7 @@ async function main() {
+@@ -87138,7 +87211,7 @@ async function main() {
          try {
            reply = { result: await dispatch(command) };
          } catch (err) {
@@ -110,7 +118,7 @@ index 0d92791..411aad7 100644
          }
          await emit({ replyTo: callId, ...reply });
        }
-@@ -87152,4 +87217,4 @@ async function main() {
+@@ -87152,4 +87225,4 @@ async function main() {
    }
    return { result: await invoke(sdk, query) };
  }

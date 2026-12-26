@@ -86957,6 +86957,14 @@ function threadsWithMain(tasks, mainPage) {
     return tasks;
   return [...tasks, { id: null, title: null, state: null, updatedAt: last.createdAt ?? null, threadId: mainPage.threadId ?? null, main: true }];
 }
+// A failed main-conversation read must not break listing the real threads.
+async function listThreadsWithMain(tasks, fetchMainPage) {
+  try {
+    return threadsWithMain(tasks, await fetchMainPage());
+  } catch {
+    return tasks;
+  }
+}
 // LOCAL PATCH end: paged main-conversation read.
 function conversation5(snapshot, query) {
   if (snapshot.agentId !== query.agentId)
@@ -87069,7 +87077,7 @@ async function callHost(sdk, request, support, query) {
     if (result.agentId !== agentId)
       throw new Refusal("wrong_agent");
     const tasks = result.tasks.map(({ id, title, state, updatedAt, threadId }) => ({ id, title, state, updatedAt, threadId }));
-    return { tasks: threadsWithMain(tasks, await sdk.mainPage(request, agentId)) };
+    return { tasks: await listThreadsWithMain(tasks, () => sdk.mainPage(request, agentId)) };
   }
   if (query.op === "read")
     return conversation5(await sdk.read(request, agentId, taskId), query);

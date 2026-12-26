@@ -67,8 +67,8 @@ function tolerantConversationWithReadState(value) {
   };
 }
 `;
-const api = new Function(`${stubs}\n${region}\nreturn { Refusal, readConversationPaged, conversationPageFetcher, threadsWithMain, refusalAnswer, requestFailure, CONVERSATION_PAGE_LIMIT };`)();
-const { Refusal, readConversationPaged, conversationPageFetcher, threadsWithMain, refusalAnswer, requestFailure, CONVERSATION_PAGE_LIMIT } = api;
+const api = new Function(`${stubs}\n${region}\nreturn { Refusal, readConversationPaged, conversationPageFetcher, threadsWithMain, listThreadsWithMain, refusalAnswer, requestFailure, CONVERSATION_PAGE_LIMIT };`)();
+const { Refusal, readConversationPaged, conversationPageFetcher, threadsWithMain, listThreadsWithMain, refusalAnswer, requestFailure, CONVERSATION_PAGE_LIMIT } = api;
 
 // ---------- fake host: the conversation-page route ----------
 // Messages are oldest to newest. A page holds the newest `limit` messages
@@ -229,6 +229,16 @@ check('sent messages list the main conversation as a thread entry', () => {
     threadId: 'thread-main',
     main: true,
   });
+});
+
+await checkAsync('a failed main read still lists the real threads', async () => {
+  const tasks = [{ id: 't1' }];
+  const failing = async () => { throw requestFailure({ ok: true, status: 500 }); };
+  assert.deepEqual(await listThreadsWithMain(tasks, failing), tasks);
+  const page = { threadId: 'thread-main', messages: [{ id: 'a', createdAt: '2026-12-01T00:00:00.000Z' }] };
+  const listed = await listThreadsWithMain(tasks, async () => page);
+  assert.equal(listed.length, 2);
+  assert.equal(listed[1].main, true);
 });
 
 if (failures > 0) {
