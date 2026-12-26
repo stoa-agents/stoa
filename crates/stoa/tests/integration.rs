@@ -1811,6 +1811,113 @@ async fn general_guidance_history_lists_newest_first_and_returns_an_earlier_revi
 }
 
 #[tokio::test]
+async fn guidance_sections_read_by_name_and_admin_updates_one_section() {
+    const ROOT_ADMIN: &str = "rootadmin-key-0123456789abcdef"; // stoa.admin
+    let h = spawn_mcp(|_, dir| {
+        let keys = json!([
+            {"name": "root", "key_sha256": sha256_hex(ROOT_ADMIN), "scopes": ["stoa.admin"]},
+            {"name": "knockonly", "key_sha256": sha256_hex(KNOCKONLY), "scopes": ["knock.send"]},
+        ]);
+        std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
+    })
+    .await;
+    let text_of = |v: &Value| {
+        v.pointer("/result/content/0/text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let factory = stoa::tools::GUIDANCE_TEXT;
+
+    // The full read is the factory text, byte for byte.
+    let (status, v) = h.tool(KNOCKONLY, "general.guidance", json!({})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(text_of(&v), factory);
+
+    // One section by name, case-insensitive, with its version metadata.
+    let (status, v) = h
+        .tool(
+            KNOCKONLY,
+            "general.guidance",
+            json!({"section": "assignments"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let sc = Harness::structured(&v);
+    assert_eq!(sc["section"], "Assignments", "{sc}");
+    assert_eq!(sc["version"], 1, "{sc}");
+    assert!(text_of(&v).starts_with("Assignments\n- When you receive work"));
+    assert!(text_of(&v).ends_with("then report."));
+
+    // An unknown section is rejected and names the real ones.
+    let (_, v) = h
+        .tool(KNOCKONLY, "general.guidance", json!({"section": "Nope"}))
+        .await;
+    assert_eq!(v["error"]["data"]["kind"], "invalid_params", "{v}");
+    assert!(v.to_string().contains("Identity"), "{v}");
+
+    // Section updates are admin-only: hidden from other principals and refused.
+    let names = tool_names(&h, KNOCKONLY).await;
+    assert!(
+        !names.iter().any(|n| n == "general.guidance_section_update"),
+        "{names:?}"
+    );
+    let (_, v) = h
+        .tool(
+            KNOCKONLY,
+            "general.guidance_section_update",
+            json!({"section": "Assignments", "text": "- Nope."}),
+        )
+        .await;
+    assert!(v.to_string().contains("insufficient_scope"), "{v}");
+
+    // The admin sees the tool and replaces one section, sending only that body.
+    let names = tool_names(&h, ROOT_ADMIN).await;
+    assert!(
+        names.iter().any(|n| n == "general.guidance_section_update"),
+        "{names:?}"
+    );
+    let new_body = "- Acknowledge within one hour.";
+    let (status, v) = h
+        .tool(
+            ROOT_ADMIN,
+            "general.guidance_section_update",
+            json!({"section": "Assignments", "text": new_body}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let sc = Harness::structured(&v);
+    assert_eq!(sc["version"], 2, "{sc}");
+    assert_eq!(sc["updated_by"], "static|static:root", "{sc}");
+
+    // The full text now differs only in that section's body.
+    let (_, v) = h.tool(KNOCKONLY, "general.guidance", json!({})).await;
+    let start = factory.find("- When you receive work").unwrap();
+    let end = factory.find("\n\nFailure and retry").unwrap();
+    let expected = format!("{}{new_body}{}", &factory[..start], &factory[end..]);
+    assert_eq!(text_of(&v), expected);
+    assert_eq!(Harness::structured(&v)["version"], 2);
+
+    // Rejected section edits store nothing and keep the version.
+    for (section, text) in [
+        ("Assignments", "  "),
+        ("Nope", "- x"),
+        ("Assignments", "- x\n\nSmuggled\n- y"),
+    ] {
+        let (_, v) = h
+            .tool(
+                ROOT_ADMIN,
+                "general.guidance_section_update",
+                json!({"section": section, "text": text}),
+            )
+            .await;
+        assert_eq!(v["error"]["data"]["kind"], "invalid_params", "{v}");
+    }
+    let (_, v) = h.tool(KNOCKONLY, "general.guidance", json!({})).await;
+    assert_eq!(Harness::structured(&v)["version"], 2, "{v}");
+}
+
+#[tokio::test]
 async fn send_message_model_switch_precedes_prompt() {
     let (oc, mock) = spawn_mock_opencode_full("pass-a", "2.5.1").await;
     let h = spawn_mcp(|_, _| {}).await;
