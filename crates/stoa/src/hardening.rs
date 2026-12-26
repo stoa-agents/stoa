@@ -41,26 +41,22 @@ impl std::fmt::Debug for MasterKey {
 fn resolve(path: &Path) -> PathBuf {
     use std::path::Component;
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut existing = abs.clone();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut resolved = loop {
-        if let Ok(real) = existing.canonicalize() {
-            break real;
-        }
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                rest.push(name.to_os_string());
-                existing = parent.to_path_buf();
-            }
-            _ => break abs.clone(),
-        }
-    };
-    for name in rest.into_iter().rev() {
-        match Path::new(&name).components().next() {
-            Some(Component::ParentDir) => {
+    let parts: Vec<Component> = abs.components().collect();
+    // The longest leading part that exists, with symlinks and `..` resolved.
+    let (mut resolved, used) = (1..=parts.len())
+        .rev()
+        .find_map(|n| {
+            let prefix: PathBuf = parts[..n].iter().collect();
+            prefix.canonicalize().ok().map(|real| (real, n))
+        })
+        .unwrap_or_else(|| (PathBuf::new(), 0));
+    for part in &parts[used..] {
+        match part {
+            Component::ParentDir => {
                 resolved.pop();
             }
-            _ => resolved.push(name),
+            Component::CurDir => {}
+            other => resolved.push(other.as_os_str()),
         }
     }
     resolved
