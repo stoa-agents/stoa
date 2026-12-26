@@ -644,8 +644,24 @@ fn pinned_client(url: &url::Url, addrs: &[SocketAddr]) -> KResult<reqwest::Clien
 /// until the owner re-registers) or bound to the caller's own client_id. A caller
 /// with no client_id (dev mode) matches only unbound labels.
 fn is_owner(sub: &Subscriber, principal: &str, client_id: Option<&str>) -> bool {
-    sub.owner_principal == principal
-        && (sub.owner_client_id.is_none() || sub.owner_client_id.as_deref() == client_id)
+    matches_owner(
+        &sub.owner_principal,
+        sub.owner_client_id.as_deref(),
+        principal,
+        client_id,
+    )
+}
+
+fn matches_owner(owner: &str, bound: Option<&str>, principal: &str, client: Option<&str>) -> bool {
+    owner == principal && (bound.is_none() || bound == client)
+}
+
+fn delivery_outcome(backend: &str, delivered: bool) -> &'static str {
+    match (backend, delivered) {
+        (BACKEND_INBOX, true) => "inbox_stored",
+        (BACKEND_MCP_EVENTS | BACKEND_WEBHOOK, true) => "callback_accepted",
+        _ => "failed",
+    }
 }
 
 fn registration_deadline(now: i64, ttl_seconds: i64) -> KResult<i64> {
@@ -1067,25 +1083,86 @@ impl KnockService {
     /// Discovery view: label + backend only. Endpoints, credential refs and
     /// owner principals are not other clients' business.
     pub fn list_subscribers(&self) -> KResult<Vec<Value>> {
-        self.purge_expired()?;
+        self.discover(None)
+    }
+
+    pub fn list_subscribers_for(
+        &self,
+        principal: &str,
+        client_id: Option<&str>,
+        admin: bool,
+    ) -> KResult<Vec<Value>> {
+        self.discover(Some((principal, client_id, admin)))
+    }
+
+    fn discover(&self, viewer: Option<(&str, Option<&str>, bool)>) -> KResult<Vec<Value>> {
+        // Take one read snapshot. Expiry filters apply even before the next
+        // cleanup. Reading discovery must never trigger a probe or an ack.
         let conn = self.db.conn();
         let mut stmt = conn
-            .prepare("SELECT label,backend,created_at FROM knock_subscribers WHERE expires_at IS NULL OR expires_at>?1 ORDER BY label")
+            .prepare(
+                "SELECT s.label, s.backend, s.created_at, s.owner_principal, s.owner_client_id,
+                        s.expires_at, s.last_delivery_outcome, s.last_delivery_at,
+                        CASE WHEN s.backend = 'mcp-events' THEN
+                          (SELECT count(*) FROM knock_events_subscriptions e
+                           WHERE e.label = s.label AND (e.expires_at IS NULL OR e.expires_at > ?1))
+                        END
+                 FROM knock_subscribers s
+                 WHERE s.expires_at IS NULL OR s.expires_at > ?1
+                 ORDER BY s.label",
+            )
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
         let rows = stmt
             .query_map([self.now()], |r| {
-                Ok(json!({
+                let mut item = json!({
                     "label": r.get::<_, String>(0)?,
                     "backend": r.get::<_, String>(1)?,
                     "created_at": r.get::<_, i64>(2)?,
-                }))
+                });
+                let owner: String = r.get(3)?;
+                let bound: Option<String> = r.get(4)?;
+                if viewer.is_some_and(|(principal, client, admin)| {
+                    admin || matches_owner(&owner, bound.as_deref(), principal, client)
+                }) {
+                    item["expires_at"] = json!(r.get::<_, Option<i64>>(5)?);
+                    let outcome: Option<String> = r.get(6)?;
+                    let at: Option<i64> = r.get(7)?;
+                    item["last_delivery"] = match (outcome.as_deref(), at) {
+                        (
+                            Some(outcome @ ("inbox_stored" | "callback_accepted" | "failed")),
+                            Some(at),
+                        ) => json!({"outcome": outcome, "at": at}),
+                        _ => Value::Null,
+                    };
+                    if let Some(count) = r.get::<_, Option<i64>>(8)? {
+                        item["active_subscriptions"] = json!(count);
+                    }
+                }
+                Ok(item)
             })
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| KnockError::Delivery(e.to_string()))?);
-        }
-        Ok(out)
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| KnockError::Delivery(e.to_string()))
+    }
+
+    // The generation stays stable for renewals but changes on re-registration
+    // after removal. A late callback cannot write to a new owner's row.
+    fn record_delivery(&self, subscriber: &Subscriber, delivered: bool) -> KResult<()> {
+        self.db
+            .conn()
+            .execute(
+                "UPDATE knock_subscribers SET last_delivery_outcome=?1, last_delivery_at=?2
+                 WHERE label=?3 AND registration_id=?4 AND backend=?5 AND (expires_at IS NULL OR expires_at>?2)",
+                params![
+                    delivery_outcome(&subscriber.backend, delivered),
+                    self.now(),
+                    subscriber.label,
+                    subscriber.registration_id,
+                    subscriber.backend
+                ],
+            )
+            .map_err(|e| KnockError::Delivery(e.to_string()))?;
+        Ok(())
     }
 
     // ---- send path ----
@@ -1255,6 +1332,11 @@ impl KnockService {
             });
         }
         let outcome = self.deliver(&subscriber, envelope).await;
+        // Never turn a successful delivery into a retry when only the
+        // diagnostic write failed. Do not log sender or callback details.
+        if self.record_delivery(&subscriber, outcome.is_ok()).is_err() {
+            tracing::warn!("could not record knock delivery outcome");
+        }
         let (status, detail) = match &outcome {
             Ok(()) => ("delivered", None),
             Err(e) => ("failed", Some(e.to_string())),
@@ -2622,6 +2704,51 @@ mod tests {
                 params![event_id, label],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn delivery_diagnostics_respect_client_ownership_and_registration_lifetime() {
+        let (svc, dir) = binding_service();
+        let principal = "user";
+        let client = Some("owner");
+        let register = || {
+            svc.register_subscriber(
+                principal,
+                client,
+                false,
+                "alpha",
+                BACKEND_INBOX,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .subscriber
+        };
+        let original = register();
+        let inspect = |caller| {
+            svc.list_subscribers_for(principal, caller, false)
+                .unwrap()
+                .remove(0)
+        };
+        assert_eq!(inspect(client).get("last_delivery"), Some(&Value::Null));
+        svc.record_delivery(&original, true).unwrap();
+        assert_eq!(inspect(client)["last_delivery"]["outcome"], "inbox_stored");
+        for other in [Some("other"), None] {
+            assert!(inspect(other).get("last_delivery").is_none());
+        }
+        svc.unregister_subscriber(principal, client, false, "alpha")
+            .unwrap();
+        let _new_owner = register();
+        // A callback may finish after removal and immediate reuse of the name.
+        svc.record_delivery(&original, false).unwrap();
+        assert_eq!(inspect(client).get("last_delivery"), Some(&Value::Null));
+        for backend in [BACKEND_WEBHOOK, BACKEND_MCP_EVENTS] {
+            assert_eq!(delivery_outcome(backend, true), "callback_accepted");
+            assert_eq!(delivery_outcome(backend, false), "failed");
+        }
+        assert_eq!(delivery_outcome(BACKEND_INBOX, false), "failed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

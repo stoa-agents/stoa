@@ -2467,15 +2467,24 @@ impl StoaServer {
 
     #[tool(
         name = "knock.list_subscribers",
-        description = "List knock subscriber labels and delivery backends (discovery; no endpoints or credentials)"
+        description = "Discover each label, backend and created_at. Owners (principal and bound client) and knock.admin also see expires_at (null for permanent labels), active_subscriptions for mcp-events (zero means no unexpired subscription), and last_delivery (null until a delivery finishes, then outcome and at). Times are Unix seconds. inbox_stored means queued, callback_accepted means at least one callback accepted, and failed means delivery failed. None proves a live listener, acknowledgement or reply. Listing never contacts subscribers or marks messages read."
     )]
     async fn knock_list_subscribers(
         &self,
         Parameters(_p): Parameters<EmptyParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        require(&auth_of(&ctx), SCOPE_KNOCK_SEND)?;
-        let subscribers = self.state.knock.list_subscribers().map_err(knock_err)?;
+        let auth = auth_of(&ctx);
+        require(&auth, SCOPE_KNOCK_SEND)?;
+        let subscribers = self
+            .state
+            .knock
+            .list_subscribers_for(
+                &auth.principal(),
+                auth.client_id.as_deref(),
+                auth.has(SCOPE_KNOCK_ADMIN),
+            )
+            .map_err(knock_err)?;
         ok(json!({"subscribers": subscribers}))
     }
 

@@ -160,6 +160,18 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        name: "subscriber delivery diagnostics",
+        apply: |conn| {
+            conn.execute_batch(
+                "ALTER TABLE knock_subscribers ADD COLUMN last_delivery_outcome TEXT;
+                 ALTER TABLE knock_subscribers ADD COLUMN last_delivery_at INTEGER;
+                 CREATE INDEX knock_subscriptions_by_label_expiry
+                    ON knock_events_subscriptions(label, expires_at);",
+            )
+            .map_err(Into::into)
+        },
+    },
 ];
 
 /// The schema version this build reads and writes.
