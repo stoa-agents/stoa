@@ -118,6 +118,14 @@ These are advice, not claims.
   proxy, and run as a dedicated user.
 - Webhook secrets are stored as-is in the database (the signer needs them
   back), so the database file is as sensitive as the signing key.
+- Backups: the database runs in WAL mode, so recent writes can sit in
+  `stoa.sqlite-wal` until a checkpoint, and `stoa.sqlite-shm` is the index for
+  that file. Copying `stoa.sqlite` alone can miss committed changes. Either
+  stop Stoa and copy all three files together, or, while it runs, use
+  `sqlite3 stoa.sqlite ".backup backup.sqlite"`, which is consistent under
+  concurrent writes. A module's `receipts.sqlite` has its own sidecars and
+  needs the same treatment. `stoa doctor` reports the journal mode and busy
+  timeout of the live database.
 - The MCP library echoes tool results, including a one-time webhook secret,
   when logging at trace level. Keep production at debug or below.
 - Keep one admin key as break-glass. Local accounts and IdP claims are not

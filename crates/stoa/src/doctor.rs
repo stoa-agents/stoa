@@ -78,6 +78,10 @@ pub const PROBES: &[(&str, &str)] = &[
         "Enable a module with admin.set_module or from the admin UI.",
     ),
     (
+        "seeds",
+        "Stored state is authoritative once a kind is seeded: change entries with the admin tools, and remove or correct the seed input (stoa reference, Seeding).",
+    ),
+    (
         "scopes",
         "Request only scopes this build offers (stoa reference lists them) in STOA_UPSTREAM_SCOPES.",
     ),
@@ -157,6 +161,32 @@ impl Report {
     }
 }
 
+fn seed_detail(diffs: &[registry::SeedDiff], skipped: &[String]) -> String {
+    let mut parts: Vec<String> = diffs
+        .iter()
+        .map(|d| {
+            let state = if d.marked {
+                "already seeded, not re-applied"
+            } else if d.stored == 0 {
+                "applies on next start"
+            } else {
+                "will not apply: the store already has rows"
+            };
+            format!(
+                "{}: {} missing, {} changed ({state})",
+                d.kind, d.missing, d.changed
+            )
+        })
+        .collect();
+    if !skipped.is_empty() {
+        parts.push(format!(
+            "{} invalid seed entries are never stored",
+            skipped.len()
+        ));
+    }
+    parts.join("; ")
+}
+
 fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
@@ -183,6 +213,38 @@ async fn probe_issuer(client: &reqwest::Client, issuer: &str) -> Result<(), Stri
         .map_err(|_| format!("{issuer}: discovery is not JSON"))?;
     if doc.get("issuer").and_then(|v| v.as_str()).is_none() {
         return Err(format!("{issuer}: discovery has no issuer"));
+    }
+    Ok(())
+}
+
+/// A configured URL as shown in doctor output: no credentials, query or
+/// fragment, which may carry secrets.
+fn display_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "(invalid URL)".to_string(),
+    }
+}
+
+/// Probe an explicit upstream endpoint. Any HTTP answer counts as reachable,
+/// except a 404 or a 5xx, which means the configured URL does not serve the
+/// endpoint. A transport error (refused, timeout, bad TLS) fails.
+async fn probe_endpoint(client: &reqwest::Client, url: &str) -> Result<(), String> {
+    let shown = display_url(url);
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("{shown}: {}", e.without_url()))?;
+    let status = resp.status();
+    if status.is_server_error() || status.as_u16() == 404 {
+        return Err(format!("{shown}: answered HTTP {status}"));
     }
     Ok(())
 }
@@ -283,11 +345,31 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             None
         }
         Some(Ok(db)) => {
-            probes.push(result(
-                "database",
-                Status::Ok,
-                format!("{} is writable", config.db_path().display()),
-            ));
+            let path = config.db_path().display().to_string();
+            let (status, detail) = match db.connection_settings() {
+                Ok(s) => {
+                    let expected = s.journal_mode == "wal"
+                        && s.busy_timeout_ms == crate::db::BUSY_TIMEOUT_MS as i64;
+                    let status = if expected { Status::Ok } else { Status::Warn };
+                    let note = if expected {
+                        String::new()
+                    } else {
+                        format!(" (expected wal and {} ms)", crate::db::BUSY_TIMEOUT_MS)
+                    };
+                    (
+                        status,
+                        format!(
+                            "{path} is writable; journal_mode={}, busy_timeout_ms={}{note}",
+                            s.journal_mode, s.busy_timeout_ms
+                        ),
+                    )
+                }
+                Err(e) => (
+                    Status::Warn,
+                    format!("{path} is writable; settings unreadable: {e}"),
+                ),
+            };
+            probes.push(result("database", status, detail));
             Some(db)
         }
         Some(Err(e)) => {
@@ -336,12 +418,19 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
     });
 
     // issuer
+    // With both authorize and token URLs set, the facade does not run
+    // discovery for the upstream issuer (oauth::upstream_endpoints), so the
+    // probe checks those URLs instead.
+    let overrides = match (&config.upstream_authorize_url, &config.upstream_token_url) {
+        (Some(a), Some(t)) if config.upstream_issuer.is_some() => Some([a.clone(), t.clone()]),
+        _ => None,
+    };
     let mut issuers: Vec<String> = Vec::new();
-    if let Some(i) = &config.upstream_issuer {
+    if let (Some(i), None) = (&config.upstream_issuer, &overrides) {
         issuers.push(i.clone());
     }
     issuers.extend(config.trusted_issuers.iter().map(|t| t.issuer.clone()));
-    probes.push(if issuers.is_empty() {
+    probes.push(if issuers.is_empty() && overrides.is_none() {
         result(
             "issuer",
             Status::Skip,
@@ -356,16 +445,26 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             Err(e) => result("issuer", Status::Fail, e.to_string()),
             Ok(client) => {
                 let mut failures = Vec::new();
+                let mut checked: Vec<String> = Vec::new();
+                if let Some(urls) = &overrides {
+                    for url in urls {
+                        match probe_endpoint(&client, url).await {
+                            Ok(()) => checked.push(display_url(url)),
+                            Err(e) => failures.push(e),
+                        }
+                    }
+                }
                 for issuer in &issuers {
-                    if let Err(e) = probe_issuer(&client, issuer).await {
-                        failures.push(e);
+                    match probe_issuer(&client, issuer).await {
+                        Ok(()) => checked.push(issuer.clone()),
+                        Err(e) => failures.push(e),
                     }
                 }
                 if failures.is_empty() {
                     result(
                         "issuer",
                         Status::Ok,
-                        format!("reachable: {}", issuers.join(", ")),
+                        format!("reachable: {}", checked.join(", ")),
                     )
                 } else {
                     result("issuer", Status::Fail, failures.join("; "))
@@ -432,6 +531,20 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             probes.push(result("modules", Status::Skip, "database unavailable"));
         }
     }
+
+    // seeds: seed inputs against stored state (read-only; see registry).
+    probes.push(match &db {
+        None => result("seeds", Status::Skip, "database unavailable"),
+        Some(db) => match registry::seed_differences(db, &config) {
+            Err(e) => result("seeds", Status::Fail, e.to_string()),
+            Ok((diffs, skipped)) if diffs.is_empty() && skipped.is_empty() => result(
+                "seeds",
+                Status::Ok,
+                "no seed input differs from stored state",
+            ),
+            Ok((diffs, skipped)) => result("seeds", Status::Warn, seed_detail(&diffs, &skipped)),
+        },
+    });
 
     // scopes: the scope table must agree with itself and with the request.
     probes.push(match reference::all_tools() {

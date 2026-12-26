@@ -143,6 +143,24 @@ const MIGRATIONS: &[Migration] = &[Migration {
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
+/// How long a connection waits for a lock before it fails with SQLITE_BUSY.
+pub const BUSY_TIMEOUT_MS: u64 = 5_000;
+
+/// Open a database file with the settings every Stoa store shares: the busy
+/// timeout, WAL journaling (stored in the file) and NORMAL synchronous.
+/// `Db::open` and the module stores all open through here.
+pub(crate) fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
+fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    // The timeout comes first so the WAL switch itself waits instead of failing.
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+}
+
 /// (version, description) of every migration, in order.
 pub fn migration_list() -> Vec<(i64, &'static str)> {
     MIGRATIONS
@@ -183,7 +201,7 @@ pub fn schema_status(path: &Path) -> anyhow::Result<Option<SchemaStatus>> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
     let current = user_version(&conn)?;
     Ok(Some(SchemaStatus {
         current,
@@ -208,7 +226,7 @@ fn init_schema(conn: &mut Connection) -> anyhow::Result<()> {
     if found > SCHEMA_VERSION {
         return Err(refuse(found));
     }
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     for (i, m) in MIGRATIONS.iter().enumerate() {
         let version = i as i64 + 1;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -307,6 +325,13 @@ const BASELINE_TABLES: &str = "
            prev_secret_expires_at INTEGER, expires_at INTEGER,
            created_at INTEGER NOT NULL);";
 
+/// Settings read back from a live connection (see `Db::connection_settings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionSettings {
+    pub journal_mode: String,
+    pub busy_timeout_ms: i64,
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -321,9 +346,8 @@ impl Db {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let mut conn = Connection::open(path)?;
-        // A transient lock (WAL setup, a second opener) should wait, not fail the start.
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // A transient lock (WAL setup, a second opener) waits, not fails the start.
+        let mut conn = open_connection(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -344,9 +368,19 @@ impl Db {
 
     pub fn open_memory() -> anyhow::Result<Self> {
         let mut conn = Connection::open_in_memory()?;
+        configure(&conn)?;
         init_schema(&mut conn)?;
         Ok(Db {
             conn: Mutex::new(conn),
+        })
+    }
+
+    /// Journal mode and busy timeout as the live connection reports them.
+    pub fn connection_settings(&self) -> anyhow::Result<ConnectionSettings> {
+        let conn = self.conn();
+        Ok(ConnectionSettings {
+            journal_mode: conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
+            busy_timeout_ms: conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?,
         })
     }
 
@@ -958,6 +992,27 @@ impl Db {
         Ok(out)
     }
 
+    /// One guidance revision by its version, or `None` when no such
+    /// revision exists.
+    pub fn guidance_revision(&self, version: i64) -> anyhow::Result<Option<GuidanceRevision>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT version,text,updated_by,updated_at FROM guidance_revisions WHERE version=?1",
+                params![version],
+                |r| {
+                    Ok(GuidanceRevision {
+                        version: r.get(0)?,
+                        text: r.get(1)?,
+                        updated_by: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     fn guidance_inner(conn: &Connection, seed: &str) -> anyhow::Result<GuidanceRevision> {
         let row = conn
             .query_row(
@@ -1022,6 +1077,46 @@ mod tests {
         assert_eq!(again.text, SEED);
     }
 
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("stoa-db-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn fresh_database_opens_in_wal_with_busy_timeout() {
+        let dir = scratch_dir("settings");
+        let path = dir.join("stoa.sqlite");
+        let db = Db::open(&path).unwrap();
+        let settings = db.connection_settings().unwrap();
+        assert_eq!(settings.journal_mode, "wal");
+        assert_eq!(settings.busy_timeout_ms, BUSY_TIMEOUT_MS as i64);
+        let synchronous: i64 = db
+            .conn()
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "synchronous=NORMAL");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "openbot")]
+    #[test]
+    fn module_store_database_is_wal() {
+        let dir = scratch_dir("module");
+        let path = dir.join("receipts.sqlite");
+        let store = crate::openbot::OpenBotStore::open(&path).unwrap();
+        drop(store);
+        // Journal mode is stored in the file, so a fresh connection sees it.
+        let conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn guidance_update_appends_and_history_records_revisions() {
         let db = Db::open_memory().unwrap();
@@ -1050,5 +1145,24 @@ mod tests {
         assert_eq!(history[2].version, 3);
         assert_eq!(history[2].updated_by, "bob");
         assert!(history.iter().all(|r| r.updated_at > 0));
+    }
+
+    #[test]
+    fn guidance_revision_fetches_one_version_or_none() {
+        let db = Db::open_memory().unwrap();
+        db.update_guidance(SEED, "house rules v2", "alice").unwrap();
+        db.update_guidance(SEED, "house rules v3", "bob").unwrap();
+
+        // An earlier revision comes back with its own text and writer,
+        // not the current one.
+        let early = db.guidance_revision(2).unwrap().expect("version 2 exists");
+        assert_eq!(early.text, "house rules v2");
+        assert_eq!(early.updated_by, "alice");
+        // The seed is version 1 and stays retrievable.
+        let seed = db.guidance_revision(1).unwrap().expect("version 1 exists");
+        assert_eq!(seed.text, SEED);
+        // A version that was never written is absent, not an error.
+        assert!(db.guidance_revision(4).unwrap().is_none());
+        assert!(db.guidance_revision(0).unwrap().is_none());
     }
 }

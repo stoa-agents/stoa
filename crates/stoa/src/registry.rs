@@ -6,6 +6,9 @@
 //!
 //! Key material is shown once at creation and only its SHA-256 is stored.
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -17,7 +20,13 @@ use crate::auth::{
 use crate::cidr::Cidr;
 use crate::config::Config;
 use crate::db::Db;
-use crate::opencode::OcError;
+#[cfg(feature = "instabox")]
+use crate::instabox::{normalize_api_base_url, validate_account_name};
+#[cfg(feature = "krino")]
+use crate::krino::{normalize_base_url, validate_instance_name};
+#[cfg(any(feature = "instabox", feature = "krino"))]
+use crate::opencode::validate_credential_ref;
+use crate::opencode::{OcError, normalize_server_url};
 use crate::util::{now_secs, random_token, sha256_hex};
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -460,37 +469,27 @@ impl Db {
             .map_err(unavailable)
     }
 
-    /// Run `insert` once per kind, and only while the table is still empty.
-    /// The marker survives deleting every row, so a later start never
-    /// re-seeds what an admin removed. An empty seed leaves no marker so
-    /// configuration added before the first real use can still seed.
+    /// Run `insert` for one seed kind, once: only while the kind has no
+    /// marker and its store has no rows. The marker and the insert commit
+    /// together, so a failed seed leaves nothing behind. A kind that stores
+    /// nothing gets no marker and can still seed on a later start.
     fn seed_once(
         &self,
-        kind: &str,
-        table: &str,
+        store: &SeedStore,
         insert: impl FnOnce(&Connection, i64) -> anyhow::Result<usize>,
     ) -> anyhow::Result<usize> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
-        let marked = tx
-            .query_row(
-                "SELECT 1 FROM registry_seeded WHERE kind=?1",
-                params![kind],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if marked {
+        if is_marked(&tx, store.kind)? {
             return Ok(0);
         }
-        let existing: i64 =
-            tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+        let existing: i64 = tx.query_row(store.count, [], |r| r.get(0))?;
         let now = now_secs();
         let inserted = if existing == 0 { insert(&tx, now)? } else { 0 };
         if existing > 0 || inserted > 0 {
             tx.execute(
                 "INSERT OR IGNORE INTO registry_seeded(kind,seeded_at) VALUES(?1,?2)",
-                params![kind, now],
+                params![store.kind, now],
             )?;
         }
         tx.commit()?;
@@ -502,14 +501,210 @@ fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// One-time seed of an empty registry from the legacy env/file inputs.
-pub fn seed(db: &Db, config: &Config) -> anyhow::Result<()> {
-    let keys = crate::auth::load_static_keys(config.static_keys_file.as_deref());
-    db.seed_once("static_keys", "static_keys", |conn, now| {
+/// A seed kind: its marker name, the SQL that counts its stored rows, and the
+/// SQL that lists them as (id, value) for `seed_differences`.
+struct SeedStore {
+    kind: &'static str,
+    count: &'static str,
+    rows: &'static str,
+}
+
+const STORE_STATIC_KEYS: SeedStore = SeedStore {
+    kind: "static_keys",
+    count: "SELECT COUNT(*) FROM static_keys",
+    rows: "SELECT name,key_sha256 FROM static_keys",
+};
+const STORE_MACHINE_CLIENTS: SeedStore = SeedStore {
+    kind: "machine_clients",
+    count: "SELECT COUNT(*) FROM machine_clients",
+    rows: "SELECT client_id,secret_sha256 FROM machine_clients",
+};
+const STORE_REDIRECT_PATTERNS: SeedStore = SeedStore {
+    kind: "redirect_patterns",
+    count: "SELECT COUNT(*) FROM redirect_patterns",
+    rows: "SELECT pattern,'' FROM redirect_patterns",
+};
+const STORE_SETTINGS: SeedStore = SeedStore {
+    kind: "settings",
+    count: "SELECT COUNT(*) FROM settings WHERE name NOT LIKE 'module.%'",
+    rows: "SELECT name,value FROM settings",
+};
+const STORE_CALLBACK_RANGES: SeedStore = SeedStore {
+    kind: "callback_ranges",
+    count: "SELECT COUNT(*) FROM callback_ranges",
+    rows: "SELECT cidr,'' FROM callback_ranges",
+};
+const STORE_SERVERS: SeedStore = SeedStore {
+    kind: "servers",
+    count: "SELECT COUNT(*) FROM servers",
+    rows: "SELECT name,url FROM servers",
+};
+const STORE_INSTABOX_ACCOUNTS: SeedStore = SeedStore {
+    kind: "instabox_accounts",
+    count: "SELECT COUNT(*) FROM instabox_accounts",
+    rows: "SELECT name,api_base_url FROM instabox_accounts",
+};
+const STORE_KRINO_INSTANCES: SeedStore = SeedStore {
+    kind: "krino_instances",
+    count: "SELECT COUNT(*) FROM krino_instances",
+    rows: "SELECT name,base_url FROM krino_instances",
+};
+
+/// Every seed kind, in seeding order.
+const SEED_STORES: &[&SeedStore] = &[
+    &STORE_STATIC_KEYS,
+    &STORE_MACHINE_CLIENTS,
+    &STORE_REDIRECT_PATTERNS,
+    &STORE_SETTINGS,
+    &STORE_CALLBACK_RANGES,
+    &STORE_SERVERS,
+    &STORE_INSTABOX_ACCOUNTS,
+    &STORE_KRINO_INSTANCES,
+];
+
+fn is_marked(conn: &Connection, kind: &str) -> anyhow::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM registry_seeded WHERE kind=?1",
+            params![kind],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn skip(skipped: &mut Vec<String>, what: String) {
+    tracing::warn!("skipping invalid seed: {what}");
+    skipped.push(what);
+}
+
+/// The entries of a JSON seed file. A missing file is no input; a file that
+/// cannot be read or parsed is reported and is no input either.
+fn read_seed_file(path: Option<&Path>, skipped: &mut Vec<String>) -> Vec<Value> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            skip(skipped, format!("file {}: {e}", path.display()));
+            return Vec::new();
+        }
+    };
+    // Parse errors can quote the offending value, so only the position is kept.
+    serde_json::from_str::<Vec<Value>>(&text).unwrap_or_else(|e| {
+        skip(
+            skipped,
+            format!(
+                "file {}: not a JSON array (line {}, column {})",
+                path.display(),
+                e.line(),
+                e.column()
+            ),
+        );
+        Vec::new()
+    })
+}
+
+fn seed_text<'a>(entry: &'a Value, key: &str) -> &'a str {
+    entry.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn seed_enabled(entry: &Value) -> bool {
+    entry
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// One server seed entry: (name, normalised URL, credential reference, enabled).
+fn server_seed(entry: &Value) -> Result<(String, String, Option<String>, bool), String> {
+    let name = seed_text(entry, "name");
+    if name.is_empty() {
+        return Err("server: an entry has no name".into());
+    }
+    let url =
+        normalize_server_url(seed_text(entry, "url")).map_err(|e| format!("server {name}: {e}"))?;
+    let credential_ref = entry
+        .get("credential_ref")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok((name.to_string(), url, credential_ref, seed_enabled(entry)))
+}
+
+/// One InstaBox account seed entry: (name, API base URL, credential, enabled).
+#[cfg(feature = "instabox")]
+fn instabox_seed(
+    entry: &Value,
+    config: &Config,
+) -> Result<(String, String, Option<String>, bool), String> {
+    let name = seed_text(entry, "name");
+    validate_account_name(name).map_err(|e| format!("InstaBox account {name}: {e}"))?;
+    let base = entry
+        .get("api_base_url")
+        .and_then(Value::as_str)
+        .unwrap_or(&config.instabox_api_base_url);
+    let base = normalize_api_base_url(base).map_err(|e| format!("InstaBox account {name}: {e}"))?;
+    let credential_ref = entry
+        .get("credential_ref")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(r) = &credential_ref {
+        validate_credential_ref(r).map_err(|e| format!("InstaBox account {name}: {e}"))?;
+    }
+    Ok((name.to_string(), base, credential_ref, seed_enabled(entry)))
+}
+
+/// One Krino instance seed entry: (name, base URL, credential, enabled, allow_writes).
+#[cfg(feature = "krino")]
+fn krino_seed(
+    entry: &Value,
+    config: &Config,
+) -> Result<(String, String, String, bool, bool), String> {
+    let name = seed_text(entry, "name");
+    validate_instance_name(name).map_err(|e| format!("Krino instance {name}: {e}"))?;
+    let base = entry
+        .get("base_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Krino instance {name}: base_url required"))?;
+    let base = normalize_base_url(base, config.krino_allow_loopback_http)
+        .map_err(|e| format!("Krino instance {name}: {e}"))?;
+    let credential_ref = entry
+        .get("credential_ref")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Krino instance {name}: credential_ref required"))?;
+    validate_credential_ref(credential_ref).map_err(|e| format!("Krino instance {name}: {e}"))?;
+    let allow_writes = entry
+        .get("allow_writes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((
+        name.to_string(),
+        base,
+        credential_ref.to_string(),
+        seed_enabled(entry),
+        allow_writes,
+    ))
+}
+
+/// Seed every registry kind and setting from its env or file input, each kind
+/// once. The rule is documented in the generated reference (section
+/// "Seeding"). Returns the invalid entries that were skipped.
+pub fn seed(db: &Db, config: &Config) -> anyhow::Result<Vec<String>> {
+    let mut skipped = Vec::new();
+    db.seed_once(&STORE_STATIC_KEYS, |conn, now| {
         let mut n = 0;
-        for k in keys {
+        for entry in read_seed_file(config.static_keys_file.as_deref(), &mut skipped) {
+            let k: StaticKey = match serde_json::from_value(entry) {
+                Ok(k) => k,
+                Err(_) => {
+                    skip(&mut skipped, "static key: entry does not match the expected fields".into());
+                    continue;
+                }
+            };
             if k.name.is_empty() || !valid_hash(&k.key_sha256) {
-                tracing::warn!("skipping invalid seed static key entry");
+                skip(&mut skipped, format!("static key {}: needs a name and a key hash", k.name));
                 continue;
             }
             n += conn.execute(
@@ -519,12 +714,18 @@ pub fn seed(db: &Db, config: &Config) -> anyhow::Result<()> {
         }
         Ok(n)
     })?;
-    let clients = crate::auth::load_machine_clients(config.machine_clients_file.as_deref());
-    db.seed_once("machine_clients", "machine_clients", |conn, now| {
+    db.seed_once(&STORE_MACHINE_CLIENTS, |conn, now| {
         let mut n = 0;
-        for c in clients {
+        for entry in read_seed_file(config.machine_clients_file.as_deref(), &mut skipped) {
+            let c: MachineClient = match serde_json::from_value(entry) {
+                Ok(c) => c,
+                Err(_) => {
+                    skip(&mut skipped, "machine client: entry does not match the expected fields".into());
+                    continue;
+                }
+            };
             if c.client_id.is_empty() || !valid_hash(&c.secret_sha256) {
-                tracing::warn!("skipping invalid seed machine client entry");
+                skip(&mut skipped, format!("machine client {}: needs an id and a secret hash", c.client_id));
                 continue;
             }
             n += conn.execute(
@@ -534,10 +735,13 @@ pub fn seed(db: &Db, config: &Config) -> anyhow::Result<()> {
         }
         Ok(n)
     })?;
-    let patterns = config.allowed_client_redirects.clone();
-    db.seed_once("redirect_patterns", "redirect_patterns", |conn, now| {
+    db.seed_once(&STORE_REDIRECT_PATTERNS, |conn, now| {
         let mut n = 0;
-        for p in patterns.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        for p in config.allowed_client_redirects.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+            if let Err(e) = validate_pattern(p) {
+                skip(&mut skipped, format!("redirect pattern {p}: {e}"));
+                continue;
+            }
             n += conn.execute(
                 "INSERT OR IGNORE INTO redirect_patterns(pattern,disabled,created_at,updated_at) VALUES(?1,0,?2,?2)",
                 params![p, now],
@@ -545,37 +749,40 @@ pub fn seed(db: &Db, config: &Config) -> anyhow::Result<()> {
         }
         Ok(n)
     })?;
-    let settings = [
-        (SETTING_OPENBOT_API_URL, config.openbot_api_url.clone()),
-        (
-            SETTING_OPENBOT_SIGNAL_URL,
-            config.openbot_signal_url.clone(),
-        ),
-    ];
-    db.seed_once("settings", "settings", |conn, now| {
+    db.seed_once(&STORE_SETTINGS, |conn, now| {
         let mut n = 0;
-        for (name, raw) in settings {
-            let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
+        let inputs = [
+            (SETTING_OPENBOT_API_URL, config.openbot_api_url.as_deref()),
+            (
+                SETTING_OPENBOT_SIGNAL_URL,
+                config.openbot_signal_url.as_deref(),
+            ),
+        ];
+        for (name, raw) in inputs {
+            let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
                 continue;
             };
-            let Ok(value) = validate_setting(name, &raw) else {
-                tracing::warn!("skipping invalid seed value for setting {name}");
-                continue;
-            };
-            n += conn.execute(
-                "INSERT OR IGNORE INTO settings(name,value,updated_at) VALUES(?1,?2,?3)",
-                params![name, value, now],
-            )?;
+            match validate_setting(name, raw) {
+                Ok(value) => {
+                    n += conn.execute(
+                        "INSERT OR IGNORE INTO settings(name,value,updated_at) VALUES(?1,?2,?3)",
+                        params![name, value, now],
+                    )?;
+                }
+                Err(e) => skip(&mut skipped, format!("setting {name}: {e}")),
+            }
         }
         Ok(n)
     })?;
-    let ranges = config.allowed_callback_ranges.clone();
-    db.seed_once("callback_ranges", "callback_ranges", |conn, now| {
+    db.seed_once(&STORE_CALLBACK_RANGES, |conn, now| {
         let mut n = 0;
-        for r in ranges.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
-            let Ok(cidr) = validate_callback_range(r) else {
-                tracing::warn!("skipping invalid seed callback range {r}");
-                continue;
+        for r in config.allowed_callback_ranges.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+            let cidr = match validate_callback_range(r) {
+                Ok(cidr) => cidr,
+                Err(e) => {
+                    skip(&mut skipped, format!("callback range {r}: {e}"));
+                    continue;
+                }
             };
             n += conn.execute(
                 "INSERT OR IGNORE INTO callback_ranges(cidr,disabled,created_at,updated_at) VALUES(?1,0,?2,?2)",
@@ -584,7 +791,106 @@ pub fn seed(db: &Db, config: &Config) -> anyhow::Result<()> {
         }
         Ok(n)
     })?;
-    Ok(())
+    db.seed_once(&STORE_SERVERS, |conn, now| {
+        let mut n = 0;
+        for entry in read_seed_file(config.seed_servers_file.as_deref(), &mut skipped) {
+            match server_seed(&entry) {
+                Ok((name, url, credential_ref, enabled)) => {
+                    n += conn.execute(
+                        "INSERT OR IGNORE INTO servers(name,url,credential_ref,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
+                        params![name, url, credential_ref, enabled as i64, now],
+                    )?;
+                }
+                Err(why) => skip(&mut skipped, why),
+            }
+        }
+        Ok(n)
+    })?;
+    #[cfg(feature = "instabox")]
+    db.seed_once(&STORE_INSTABOX_ACCOUNTS, |conn, now| {
+        let mut n = 0;
+        for entry in read_seed_file(config.seed_instabox_accounts_file.as_deref(), &mut skipped) {
+            match instabox_seed(&entry, config) {
+                Ok((name, base, credential_ref, enabled)) => {
+                    n += conn.execute(
+                        "INSERT OR IGNORE INTO instabox_accounts(name,api_base_url,credential_ref,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
+                        params![name, base, credential_ref, enabled as i64, now],
+                    )?;
+                }
+                Err(why) => skip(&mut skipped, why),
+            }
+        }
+        Ok(n)
+    })?;
+    #[cfg(feature = "krino")]
+    db.seed_once(&STORE_KRINO_INSTANCES, |conn, now| {
+        let mut n = 0;
+        for entry in read_seed_file(config.seed_krino_instances_file.as_deref(), &mut skipped) {
+            match krino_seed(&entry, config) {
+                Ok((name, base, credential_ref, enabled, allow_writes)) => {
+                    n += conn.execute(
+                        "INSERT OR IGNORE INTO krino_instances(name,base_url,credential_ref,enabled,allow_writes,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+                        params![name, base, credential_ref, enabled as i64, allow_writes as i64, now],
+                    )?;
+                }
+                Err(why) => skip(&mut skipped, why),
+            }
+        }
+        Ok(n)
+    })?;
+    Ok(skipped)
+}
+
+/// One seed kind whose input the store does not hold as written.
+pub struct SeedDiff {
+    pub kind: &'static str,
+    /// Seed entries with no stored row (deleted, or never stored).
+    pub missing: usize,
+    /// Seed entries whose stored value differs from the input.
+    pub changed: usize,
+    /// Whether the kind already carries its seeded-once marker.
+    pub marked: bool,
+    /// Rows the store holds for this kind.
+    pub stored: i64,
+}
+
+fn id_values(db: &Db, sql: &str) -> anyhow::Result<HashMap<String, String>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Compare the seed inputs with the stored rows; changes nothing. The seeding
+/// code runs against an empty in-memory database, so the rule and the
+/// validation are the ones start-up applies. Returns the kinds that differ and
+/// the invalid entries that seeding skips.
+pub fn seed_differences(db: &Db, config: &Config) -> anyhow::Result<(Vec<SeedDiff>, Vec<String>)> {
+    let scratch = Db::open_memory()?;
+    let skipped = seed(&scratch, config)?;
+    let mut diffs = Vec::new();
+    for store in SEED_STORES {
+        let want = id_values(&scratch, store.rows)?;
+        let have = id_values(db, store.rows)?;
+        let missing = want.keys().filter(|id| !have.contains_key(*id)).count();
+        let changed = want
+            .iter()
+            .filter(|(id, value)| have.get(id.as_str()).is_some_and(|h| h != *value))
+            .count();
+        if missing + changed == 0 {
+            continue;
+        }
+        let marked = is_marked(&db.conn(), store.kind)?;
+        let stored: i64 = db.conn().query_row(store.count, [], |r| r.get(0))?;
+        diffs.push(SeedDiff {
+            kind: store.kind,
+            missing,
+            changed,
+            marked,
+            stored,
+        });
+    }
+    Ok((diffs, skipped))
 }
 
 // ---------- operations behind the admin tools ----------
@@ -817,5 +1123,52 @@ mod tests {
         }
         seed(&db, &config).unwrap();
         assert!(db.active_redirect_patterns().unwrap().is_empty());
+    }
+
+    #[test]
+    fn seed_warnings_never_quote_input_values() {
+        let dir = std::env::temp_dir().join(format!("stoa-seed-quote-{}", random_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = dir.join("keys.json");
+        let clients = dir.join("clients.json");
+        // A bare string where an entry is expected, and a non-array file.
+        std::fs::write(&keys, r#"["plaintext-secret-key"]"#).unwrap();
+        std::fs::write(&clients, r#""plaintext-secret-client""#).unwrap();
+        let config = Config {
+            static_keys_file: Some(keys),
+            machine_clients_file: Some(clients),
+            ..Config::default()
+        };
+        let skipped = seed(&Db::open_memory().unwrap(), &config).unwrap();
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(
+            skipped.iter().all(|s| !s.contains("plaintext-secret")),
+            "{skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kind_that_already_has_rows_is_marked_and_not_imported() {
+        let db = Db::open_memory().unwrap();
+        let none = Config {
+            allowed_client_redirects: vec!["https://old.example.test/cb".into()],
+            ..Config::default()
+        };
+        seed(&db, &none).unwrap();
+        // Simulate an install from before the marker: rows, no marker.
+        db.conn()
+            .execute("DELETE FROM registry_seeded", [])
+            .unwrap();
+        let later = Config {
+            allowed_client_redirects: vec!["https://new.example.test/cb".into()],
+            ..Config::default()
+        };
+        seed(&db, &later).unwrap();
+        assert_eq!(
+            db.active_redirect_patterns().unwrap(),
+            vec!["https://old.example.test/cb".to_string()]
+        );
+        assert!(is_marked(&db.conn(), "redirect_patterns").unwrap());
     }
 }
