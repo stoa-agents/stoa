@@ -212,6 +212,7 @@ async fn approvals_scope_split_and_labelled_stubs() {
         vec![
             "approvals.answer".to_string(),
             "general.guidance".to_string(),
+            "general.guidance_history".to_string(),
             "general.guidance_update".to_string()
         ],
         "{names:?}"
@@ -433,6 +434,7 @@ async fn machine_client_approvals_needs_opt_in_and_explicit_request() {
         vec![
             "approvals.answer".to_string(),
             "general.guidance".to_string(),
+            "general.guidance_history".to_string(),
             "general.guidance_update".to_string()
         ],
         "{names:?}"

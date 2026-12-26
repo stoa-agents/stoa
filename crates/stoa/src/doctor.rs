@@ -187,6 +187,38 @@ async fn probe_issuer(client: &reqwest::Client, issuer: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// A configured URL as shown in doctor output: no credentials, query or
+/// fragment, which may carry secrets.
+fn display_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "(invalid URL)".to_string(),
+    }
+}
+
+/// Probe an explicit upstream endpoint. Any HTTP answer counts as reachable,
+/// except a 404 or a 5xx, which means the configured URL does not serve the
+/// endpoint. A transport error (refused, timeout, bad TLS) fails.
+async fn probe_endpoint(client: &reqwest::Client, url: &str) -> Result<(), String> {
+    let shown = display_url(url);
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("{shown}: {}", e.without_url()))?;
+    let status = resp.status();
+    if status.is_server_error() || status.as_u16() == 404 {
+        return Err(format!("{shown}: answered HTTP {status}"));
+    }
+    Ok(())
+}
+
 /// Run every probe against the configuration read through `lookup`.
 pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
     let mut probes = Vec::new();
@@ -283,11 +315,31 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             None
         }
         Some(Ok(db)) => {
-            probes.push(result(
-                "database",
-                Status::Ok,
-                format!("{} is writable", config.db_path().display()),
-            ));
+            let path = config.db_path().display().to_string();
+            let (status, detail) = match db.connection_settings() {
+                Ok(s) => {
+                    let expected = s.journal_mode == "wal"
+                        && s.busy_timeout_ms == crate::db::BUSY_TIMEOUT_MS as i64;
+                    let status = if expected { Status::Ok } else { Status::Warn };
+                    let note = if expected {
+                        String::new()
+                    } else {
+                        format!(" (expected wal and {} ms)", crate::db::BUSY_TIMEOUT_MS)
+                    };
+                    (
+                        status,
+                        format!(
+                            "{path} is writable; journal_mode={}, busy_timeout_ms={}{note}",
+                            s.journal_mode, s.busy_timeout_ms
+                        ),
+                    )
+                }
+                Err(e) => (
+                    Status::Warn,
+                    format!("{path} is writable; settings unreadable: {e}"),
+                ),
+            };
+            probes.push(result("database", status, detail));
             Some(db)
         }
         Some(Err(e)) => {
@@ -336,12 +388,19 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
     });
 
     // issuer
+    // With both authorize and token URLs set, the facade does not run
+    // discovery for the upstream issuer (oauth::upstream_endpoints), so the
+    // probe checks those URLs instead.
+    let overrides = match (&config.upstream_authorize_url, &config.upstream_token_url) {
+        (Some(a), Some(t)) if config.upstream_issuer.is_some() => Some([a.clone(), t.clone()]),
+        _ => None,
+    };
     let mut issuers: Vec<String> = Vec::new();
-    if let Some(i) = &config.upstream_issuer {
+    if let (Some(i), None) = (&config.upstream_issuer, &overrides) {
         issuers.push(i.clone());
     }
     issuers.extend(config.trusted_issuers.iter().map(|t| t.issuer.clone()));
-    probes.push(if issuers.is_empty() {
+    probes.push(if issuers.is_empty() && overrides.is_none() {
         result(
             "issuer",
             Status::Skip,
@@ -356,16 +415,26 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             Err(e) => result("issuer", Status::Fail, e.to_string()),
             Ok(client) => {
                 let mut failures = Vec::new();
+                let mut checked: Vec<String> = Vec::new();
+                if let Some(urls) = &overrides {
+                    for url in urls {
+                        match probe_endpoint(&client, url).await {
+                            Ok(()) => checked.push(display_url(url)),
+                            Err(e) => failures.push(e),
+                        }
+                    }
+                }
                 for issuer in &issuers {
-                    if let Err(e) = probe_issuer(&client, issuer).await {
-                        failures.push(e);
+                    match probe_issuer(&client, issuer).await {
+                        Ok(()) => checked.push(issuer.clone()),
+                        Err(e) => failures.push(e),
                     }
                 }
                 if failures.is_empty() {
                     result(
                         "issuer",
                         Status::Ok,
-                        format!("reachable: {}", issuers.join(", ")),
+                        format!("reachable: {}", checked.join(", ")),
                     )
                 } else {
                     result("issuer", Status::Fail, failures.join("; "))
