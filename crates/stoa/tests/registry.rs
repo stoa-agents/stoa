@@ -820,3 +820,277 @@ fn an_invalid_seed_entry_is_skipped_and_the_rest_are_stored() {
     assert_eq!(db.active_callback_ranges().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Scope list of a static key or machine client, as `admin.list` shows it.
+async fn listed_scopes(s: &Server, kind: &str, id: &str) -> Vec<String> {
+    let listed = s.admin("admin.list", json!({"kind": kind})).await;
+    listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap_or_else(|| panic!("{id} not listed"))["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn admin_set_scopes_grants_and_revokes_for_a_static_key_on_the_next_request() {
+    let (s, _dir) = spawn().await;
+    let created = s
+        .admin(
+            "admin.create_static_key",
+            json!({"name": "helper", "scopes": ["opencode.use"]}),
+        )
+        .await;
+    let key = created["key"].as_str().unwrap().to_string();
+    let edit = "general.guidance_update";
+    assert!(!s.names(&key).await.iter().any(|n| n == edit));
+
+    // Grant one scope to the existing key: no new key, no restart.
+    let set = s
+        .admin(
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "helper", "scopes": ["opencode.use", "general.edit"]}),
+        )
+        .await;
+    assert_eq!(set["scopes"], json!(["opencode.use", "general.edit"]));
+    assert!(s.names(&key).await.iter().any(|n| n == edit), "granted");
+    assert_eq!(
+        listed_scopes(&s, "static_key", "helper").await,
+        ["opencode.use", "general.edit"]
+    );
+
+    // Revoke by leaving it out of the full list.
+    s.admin(
+        "admin.set_scopes",
+        json!({"kind": "static_key", "id": "helper", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    assert!(!s.names(&key).await.iter().any(|n| n == edit), "revoked");
+    let (status, v) = s.tool(&key, edit, json!({"text": "Nope."})).await;
+    assert_eq!(status, 403, "{v}");
+}
+
+#[tokio::test]
+async fn admin_set_scopes_takes_effect_for_machine_clients_on_the_next_token() {
+    let (s, _dir) = spawn().await;
+    let created = s
+        .admin("admin.create_machine_client", json!({"name": "bot"}))
+        .await;
+    let secret = created["client_secret"].as_str().unwrap().to_string();
+    let edit = "general.guidance_update";
+
+    s.admin(
+        "admin.set_scopes",
+        json!({"kind": "machine_client", "id": "bot", "scopes": ["opencode.use", "general.edit"]}),
+    )
+    .await;
+    let (status, body) = s.token("bot", &secret).await;
+    assert_eq!(status, 200, "{body}");
+    let granted = body["access_token"].as_str().unwrap().to_string();
+    assert!(body["scope"].as_str().unwrap().contains("general.edit"));
+    assert!(s.names(&granted).await.iter().any(|n| n == edit));
+
+    // Revoking changes the next token. A token already issued keeps its
+    // scopes until it expires, as documented in docs/oauth.md.
+    s.admin(
+        "admin.set_scopes",
+        json!({"kind": "machine_client", "id": "bot", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    let (_, body) = s.token("bot", &secret).await;
+    let narrowed = body["access_token"].as_str().unwrap().to_string();
+    assert!(!s.names(&narrowed).await.iter().any(|n| n == edit));
+    assert!(
+        s.names(&granted).await.iter().any(|n| n == edit),
+        "an issued token keeps its scopes"
+    );
+}
+
+#[tokio::test]
+async fn admin_set_scopes_refuses_unknown_scopes_and_approvals_answer_and_changes_nothing() {
+    let (s, _dir) = spawn().await;
+    s.admin(
+        "admin.create_static_key",
+        json!({"name": "helper", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    for (scopes, why) in [
+        (json!(["opencode.use", "nope.scope"]), "unknown scope"),
+        (json!(["approvals.answer"]), "approvals.answer"),
+        (
+            json!(["opencode.use", "approvals.answer"]),
+            "approvals.answer",
+        ),
+    ] {
+        let (status, v) = s
+            .tool(
+                ROOT,
+                "admin.set_scopes",
+                json!({"kind": "static_key", "id": "helper", "scopes": scopes}),
+            )
+            .await;
+        assert_eq!(status, 200, "{v}");
+        assert!(v.to_string().contains(why), "{why}: {v}");
+        assert_eq!(
+            listed_scopes(&s, "static_key", "helper").await,
+            ["opencode.use"],
+            "{why} changed the scopes"
+        );
+    }
+    // Unknown participants are refused too.
+    let (_, v) = s
+        .tool(
+            ROOT,
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "nobody", "scopes": []}),
+        )
+        .await;
+    assert!(v.to_string().contains("not registered"), "{v}");
+    // Only stoa.admin may call the tool.
+    let (_, v) = s
+        .tool(
+            AGENT,
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "helper", "scopes": ["general.edit"]}),
+        )
+        .await;
+    assert!(v.pointer("/result/structuredContent").is_none(), "{v}");
+    assert_eq!(
+        listed_scopes(&s, "static_key", "helper").await,
+        ["opencode.use"]
+    );
+}
+
+#[tokio::test]
+async fn admin_set_scopes_keeps_the_last_admin_credential_an_admin() {
+    let (s, _dir) = spawn().await;
+    // The only stoa.admin credential cannot give the scope up.
+    let (_, v) = s
+        .tool(
+            ROOT,
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "root", "scopes": ["opencode.use"]}),
+        )
+        .await;
+    assert!(v.to_string().contains("last active credential"), "{v}");
+    assert_eq!(
+        listed_scopes(&s, "static_key", "root").await,
+        ["stoa.admin"]
+    );
+
+    // With a second admin key, the first may give it up; the second then may not.
+    let created = s
+        .admin(
+            "admin.create_machine_client",
+            json!({"name": "backup", "scopes": ["stoa.admin"]}),
+        )
+        .await;
+    let backup = created["client_secret"].as_str().unwrap().to_string();
+    let (_, v) = s
+        .tool(
+            ROOT,
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "root", "scopes": ["opencode.use"]}),
+        )
+        .await;
+    assert!(v.get("error").is_none(), "{v}");
+    let (_, body) = s.token("backup", &backup).await;
+    let backup_token = body["access_token"].as_str().unwrap().to_string();
+    let (_, v) = s
+        .tool(
+            &backup_token,
+            "admin.set_scopes",
+            json!({"kind": "machine_client", "id": "backup", "scopes": ["opencode.use"]}),
+        )
+        .await;
+    assert!(v.to_string().contains("last active credential"), "{v}");
+}
+
+#[tokio::test]
+async fn admin_set_scopes_writes_an_audit_row_with_actor_and_time() {
+    let (s, dir) = spawn().await;
+    s.admin(
+        "admin.create_static_key",
+        json!({"name": "helper", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    s.admin(
+        "admin.set_scopes",
+        json!({"kind": "static_key", "id": "helper", "scopes": ["opencode.use", "general.edit"]}),
+    )
+    .await;
+    let conn = rusqlite::Connection::open(dir.join("data/stoa.sqlite")).unwrap();
+    let row = conn
+        .query_row(
+            "SELECT actor, kind, id, old_scopes, new_scopes, at FROM registry_scope_audit",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row.0, "static:root");
+    assert_eq!(row.1, "static_key");
+    assert_eq!(row.2, "helper");
+    assert_eq!(row.3, r#"["opencode.use"]"#);
+    assert_eq!(row.4, r#"["opencode.use","general.edit"]"#);
+    assert!(row.5 >= before, "time recorded");
+}
+
+#[tokio::test]
+async fn admin_set_scopes_leaves_an_operator_approvals_opt_in_unchanged() {
+    let (s, dir) = spawn().await;
+    s.admin(
+        "admin.create_static_key",
+        json!({"name": "owner", "scopes": ["opencode.use"]}),
+    )
+    .await;
+    // The opt-in is operator-only (seed file or CLI); simulate it in the database.
+    let conn = rusqlite::Connection::open(dir.join("data/stoa.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE static_keys SET scopes=?1, approvals_answer=1 WHERE name='owner'",
+        [r#"["opencode.use","approvals.answer"]"#],
+    )
+    .unwrap();
+    let set = s
+        .admin(
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "owner", "scopes": ["general.edit"]}),
+        )
+        .await;
+    assert_eq!(set["scopes"], json!(["general.edit", "approvals.answer"]));
+    let (scopes, flag): (String, i64) = conn
+        .query_row(
+            "SELECT scopes, approvals_answer FROM static_keys WHERE name='owner'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(scopes, r#"["general.edit","approvals.answer"]"#);
+    assert_eq!(flag, 1);
+    // Asking for it is still refused, held or not.
+    let (_, v) = s
+        .tool(
+            ROOT,
+            "admin.set_scopes",
+            json!({"kind": "static_key", "id": "owner", "scopes": ["approvals.answer"]}),
+        )
+        .await;
+    assert!(v.to_string().contains("approvals.answer"), "{v}");
+}

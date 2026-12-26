@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Form,
+    body::Bytes,
     extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
@@ -26,11 +27,13 @@ use axum::{
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::auth::{AuthContext, SCOPE_STOA_ADMIN};
+use crate::auth::{
+    AuthContext, SCOPE_APPROVALS_ANSWER, SCOPE_DOCS, SCOPE_STOA_ADMIN, SURFACE_SCOPES,
+};
 use crate::local_auth::{PeerAddr, check_origin, check_transport, client_ip_key};
 use crate::oauth::{ADMIN_UI_CLIENT_ID, LocalSignInError, TokenForm, verify_local_sign_in};
 use crate::opencode::OcError;
-use crate::registry::{self, RegistryKind};
+use crate::registry::{self, RegistryKind, ScopeKind};
 use crate::util::{
     ct_eq, html_escape as esc, iso8601_utc, now_secs, random_token, sha256_b64url, sha256_hex,
 };
@@ -81,6 +84,7 @@ pub struct AdminSessions {
 }
 
 struct Active {
+    actor: String,
     csrf: String,
     flash: Option<String>,
 }
@@ -201,6 +205,7 @@ impl AppState {
         }
         let s = map.get_mut(&key).expect("checked above");
         Ok(Active {
+            actor: s.ctx.subject.clone(),
             csrf: s.csrf.clone(),
             flash: s.flash.take(),
         })
@@ -461,6 +466,23 @@ fn registries_body(state: &AppState, csrf: &str) -> String {
                 ),
                 post_form(csrf, "delete", &f, "Delete"),
             ));
+            let scope_kind = match kind {
+                RegistryKind::StaticKey => Some(ScopeKind::StaticKey),
+                RegistryKind::MachineClient => Some(ScopeKind::MachineClient),
+                _ => None,
+            };
+            if let Some(scope_kind) = scope_kind {
+                let held: Vec<String> = r["scopes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect();
+                b.push_str(&format!(
+                    "<tr><td colspan=\"4\">{}</td></tr>",
+                    scope_form(csrf, scope_kind, id, &held)
+                ));
+            }
         }
         b.push_str("</table>");
         let add = |action: &str, label: &str, field: &str, scopes: bool| {
@@ -507,6 +529,50 @@ fn registries_body(state: &AppState, csrf: &str) -> String {
     }
     b.push_str("</table>");
     b
+}
+
+/// One participant's scope checkboxes: one per surface scope except
+/// `approvals.answer` (never grantable here), checked when held.
+fn scope_form(csrf: &str, kind: ScopeKind, id: &str, held: &[String]) -> String {
+    let kind_name = match kind {
+        ScopeKind::StaticKey => "static_key",
+        ScopeKind::MachineClient => "machine_client",
+    };
+    let mut s = format!(
+        "<details><summary>Scopes</summary><form method=\"post\" action=\"/admin/scopes\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"kind\" value=\"{kind_name}\">\
+         <input type=\"hidden\" name=\"id\" value=\"{}\">",
+        esc(csrf),
+        esc(id)
+    );
+    for scope in SURFACE_SCOPES
+        .iter()
+        .filter(|s| **s != SCOPE_APPROVALS_ANSWER)
+    {
+        let doc = SCOPE_DOCS
+            .iter()
+            .find(|(s, _)| s == scope)
+            .map(|(_, d)| *d)
+            .unwrap_or_default();
+        let checked = if held.iter().any(|h| h.as_str() == *scope) {
+            " checked"
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            "<p><label><input type=\"checkbox\" name=\"scopes\" value=\"{0}\"{checked}> <code>{0}</code> {1}</label></p>",
+            esc(scope),
+            esc(doc)
+        ));
+    }
+    if held.iter().any(|h| h.as_str() == SCOPE_APPROVALS_ANSWER) {
+        s.push_str(
+            "<p class=\"warn\">Holds approvals.answer (an operator opt-in). It cannot be granted or \
+             removed here; saving this form leaves it as it is.</p>",
+        );
+    }
+    s.push_str("<button>Save scopes</button></form></details>");
+    s
 }
 
 fn login_page(msg: Option<&str>, local: bool, built_in: bool) -> String {
@@ -1160,4 +1226,52 @@ pub async fn act(
             Redirect::to(back).into_response()
         }
     }
+}
+
+/// Replace a participant's scopes from the checkboxes on the registries page.
+/// Same session, CSRF and Origin checks as `/admin/act`; the change is
+/// `registry::set_scopes`, the function behind `admin.set_scopes`. The result
+/// is shown as a flash on the registries page.
+pub async fn set_scopes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    PeerAddr(peer): PeerAddr,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&state, &headers, peer, true) {
+        return r;
+    }
+    let active = match state.admin_session(&headers) {
+        Ok(a) => a,
+        Err(d) => return denied(d, true),
+    };
+    // Each checked box repeats `scopes`, which a struct extractor cannot read.
+    let (mut csrf, mut kind, mut id) = (String::new(), String::new(), String::new());
+    let mut scopes = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(&body) {
+        match key.as_ref() {
+            "csrf" => csrf = value.into_owned(),
+            "kind" => kind = value.into_owned(),
+            "id" => id = value.into_owned(),
+            "scopes" => scopes.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    if !ct_eq(&csrf, &active.csrf) {
+        return text_error(StatusCode::FORBIDDEN, "csrf check failed");
+    }
+    let id = id.trim().to_string();
+    let kind = match kind.as_str() {
+        "static_key" => Ok(ScopeKind::StaticKey),
+        "machine_client" => Ok(ScopeKind::MachineClient),
+        _ => Err(OcError::Invalid("unknown registry kind".into())),
+    };
+    let msg = match kind
+        .and_then(|kind| registry::set_scopes(&state.db, &active.actor, kind, &id, &scopes))
+    {
+        Ok(_) => format!("{id} scopes saved"),
+        Err(e) => format!("Refused: {e}"),
+    };
+    state.admin_flash(&headers, msg);
+    Redirect::to("/admin/registries").into_response()
 }

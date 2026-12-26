@@ -108,6 +108,16 @@ database state, managed at runtime with the `admin.*` tools (scope
 secret is shown once at creation and only its SHA-256 is stored. Machine-client
 access tokens already issued remain valid until they expire.
 
+A key's or machine client's scopes can be changed after creation with
+`admin.set_scopes`, or with the scope checkboxes on the admin UI registries
+page. The list given is the full new list, so a scope left out is revoked. A
+static key takes the change on its next request (`registry::admin_set_scopes_grants_and_revokes_for_a_static_key_on_the_next_request`).
+A machine client's change applies to tokens issued after it, and an access token
+already issued keeps its scopes until it expires
+(`registry::admin_set_scopes_takes_effect_for_machine_clients_on_the_next_token`).
+Local accounts are not changed by this tool: their allowed scopes are set by the
+host-side CLI.
+
 `static-keys.json`, `machine-clients.json` and `STOA_ALLOWED_CLIENT_REDIRECTS`
 (or the built-in defaults) are seed inputs. They follow the seeding rule in
 `docs/reference.md` (section Seeding): each seeds once per database, and after
