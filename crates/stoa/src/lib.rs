@@ -133,6 +133,11 @@ impl AppState {
         let signing_key = auth::load_or_create_signing_key(&config)?;
         // Registration is database state; env/files only seed an empty one.
         registry::seed(&db, &config)?;
+        #[cfg(feature = "openbot")]
+        {
+            openbot::ensure_policy_schema(&db)?;
+            openbot::seed_policy_from_file(&db, config.openbot_policy_path.as_deref())?;
+        }
         #[cfg(feature = "knock")]
         let knock = knock::KnockService::new(
             db.clone(),
@@ -157,12 +162,9 @@ impl AppState {
             endpoints: Some(openbot::endpoints_from_db(db.clone())),
             session_credential_ref: config.openbot_session_credential_ref.clone(),
             secrets_dir: config.secrets_dir.clone(),
-            policy: config
-                .openbot_policy_path
-                .as_deref()
-                .and_then(openbot::load_policy),
+            policy: None,
+            policy_db: Some(db.clone()),
             peer_binary: config.openbot_peer_binary.clone(),
-            policy_path: config.openbot_policy_path.clone(),
             store: config.openbot_state_dir.as_ref().and_then(|dir| {
                 match openbot::OpenBotStore::open(&dir.join("receipts.sqlite")) {
                     Ok(store) => Some(Arc::new(store)),

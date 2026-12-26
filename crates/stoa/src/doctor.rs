@@ -58,6 +58,10 @@ pub const PROBES: &[(&str, &str)] = &[
         "Make STOA_DATA_DIR a directory the server user can create files in and write to.",
     ),
     (
+        "openbot_policy",
+        "The OpenBot policy is database state: pin hosts and grant clients with admin.set_openbot_host and admin.set_openbot_grant. STOA_OPENBOT_POLICY_PATH only seeds an empty database once.",
+    ),
+    (
         "base_url",
         "Set STOA_BASE_URL to the public https URL clients use (claude.ai and ChatGPT cannot reach plain http or a private address).",
     ),
@@ -249,6 +253,33 @@ async fn probe_endpoint(client: &reqwest::Client, url: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Report where the OpenBot policy comes from. Read-only: the tables are
+/// created by the module on start, so their absence is not a failure.
+fn openbot_policy_probe(db: &Db) -> ProbeResult {
+    let conn = db.conn();
+    let count = |sql: &str| -> Option<i64> { conn.query_row(sql, [], |r| r.get(0)).ok() };
+    let table_exists =
+        count("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='openbot_hosts'")
+            .unwrap_or(0)
+            > 0;
+    if !table_exists {
+        return result(
+            "openbot_policy",
+            Status::Ok,
+            "source: database (no OpenBot policy yet; the table is created on first start)",
+        );
+    }
+    let hosts = count("SELECT COUNT(*) FROM openbot_hosts").unwrap_or(0);
+    let grants = count("SELECT COUNT(*) FROM openbot_grants").unwrap_or(0);
+    let seeded =
+        count("SELECT COUNT(*) FROM registry_seeded WHERE kind='openbot_hosts'").unwrap_or(0) > 0;
+    let mut detail = format!("source: database; {hosts} pinned host(s), {grants} grant(s)");
+    if seeded {
+        detail.push_str("; seeded once from the policy file");
+    }
+    result("openbot_policy", Status::Ok, detail)
+}
+
 /// Run every probe against the configuration read through `lookup`.
 pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
     let mut probes = Vec::new();
@@ -381,6 +412,16 @@ pub async fn run(lookup: impl Fn(&str) -> Option<String>) -> Report {
             None
         }
     };
+
+    // openbot_policy: where the operations policy comes from (read-only).
+    probes.push(match &db {
+        None => result(
+            "openbot_policy",
+            Status::Skip,
+            "not checked: database not opened",
+        ),
+        Some(db) => openbot_policy_probe(db),
+    });
 
     // base_url
     let base = url::Url::parse(&config.base_url).ok();

@@ -473,7 +473,7 @@ impl Db {
     /// marker and its store has no rows. The marker and the insert commit
     /// together, so a failed seed leaves nothing behind. A kind that stores
     /// nothing gets no marker and can still seed on a later start.
-    fn seed_once(
+    pub(crate) fn seed_once(
         &self,
         store: &SeedStore,
         insert: impl FnOnce(&Connection, i64) -> anyhow::Result<usize>,
@@ -503,12 +503,19 @@ fn valid_hash(h: &str) -> bool {
 
 /// A seed kind: its marker name, the SQL that counts its stored rows, and the
 /// SQL that lists them as (id, value) for `seed_differences`.
-struct SeedStore {
-    kind: &'static str,
-    count: &'static str,
-    rows: &'static str,
+pub(crate) struct SeedStore {
+    pub(crate) kind: &'static str,
+    pub(crate) count: &'static str,
+    pub(crate) rows: &'static str,
 }
 
+/// The OpenBot operations policy (hosts and grants), seeded from the legacy
+/// policy file by the OpenBot module rather than by `seed`.
+pub(crate) const STORE_OPENBOT_HOSTS: SeedStore = SeedStore {
+    kind: "openbot_hosts",
+    count: "SELECT COUNT(*) FROM openbot_hosts",
+    rows: "SELECT host_id,fingerprint FROM openbot_hosts",
+};
 const STORE_STATIC_KEYS: SeedStore = SeedStore {
     kind: "static_keys",
     count: "SELECT COUNT(*) FROM static_keys",
