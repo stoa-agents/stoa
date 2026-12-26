@@ -742,7 +742,7 @@ pub async fn login(
         ("static", Some(name)) => Recheck::StaticKey(name.to_string()),
         _ => Recheck::None,
     };
-    start_session(&state, &headers, peer, ctx, recheck)
+    start_session(&state, &headers, peer, ctx, recheck, admin_redirect())
 }
 
 #[derive(Deserialize)]
@@ -812,7 +812,32 @@ pub async fn local_login(
         username: account.username,
         version: account.token_version,
     };
-    start_session(&state, &headers, peer, ctx, recheck)
+    start_session(&state, &headers, peer, ctx, recheck, admin_redirect())
+}
+
+fn admin_redirect() -> Response {
+    Redirect::to("/admin").into_response()
+}
+
+/// A redirect chain from another site can withhold the Strict session
+/// cookie all the way to /admin. Finish that navigation here, then start
+/// a same-site one. Never send the callback's code or state as a referrer.
+fn upstream_landing() -> Response {
+    let mut resp = page_response(
+        StatusCode::OK,
+        concat!(
+            r#"<!doctype html><html lang="en"><head><meta charset="utf-8">"#,
+            r#"<meta http-equiv="refresh" content="0;url=/admin">"#,
+            r#"<title>Signed in to Stoa</title></head><body>"#,
+            r#"<a href="/admin">Continue to Stoa admin</a></body></html>"#,
+        )
+        .into(),
+    );
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 /// Create the session for a verified credential and set its cookie.
@@ -822,6 +847,7 @@ fn start_session(
     peer: Option<IpAddr>,
     ctx: AuthContext,
     recheck: Recheck,
+    mut resp: Response,
 ) -> Response {
     let id = random_token(32);
     let csrf = random_token(24);
@@ -849,7 +875,6 @@ fn start_session(
         );
     }
     let secure = check_transport(&state.config, headers, peer).is_ok_and(|s| s == "https");
-    let mut resp = Redirect::to("/admin").into_response();
     let cookie = format!(
         "{COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age={SESSION_SECS}{}",
         if secure { "; Secure" } else { "" }
@@ -1025,11 +1050,11 @@ pub async fn oauth_callback(
     }
     // A local account is re-checked on every request; an upstream identity
     // has no local record to re-check (see docs/security.md).
-    let recheck = match validated.local {
-        Some((username, version)) => Recheck::Local { username, version },
-        None => Recheck::None,
+    let (recheck, landing) = match validated.local {
+        Some((username, version)) => (Recheck::Local { username, version }, admin_redirect()),
+        None => (Recheck::None, upstream_landing()),
     };
-    let mut resp = start_session(&state, &headers, peer, validated.ctx, recheck);
+    let mut resp = start_session(&state, &headers, peer, validated.ctx, recheck, landing);
     let secure = check_transport(&state.config, &headers, peer).is_ok_and(|s| s == "https");
     set_cookie(
         &mut resp,

@@ -2837,15 +2837,48 @@ async fn upstream_admin_signs_in_through_the_built_in_client_only_with_the_claim
 
     // The scope string alone is not an entitlement.
     idp.set_claims_patch(Some(json!({"scope": "openid stoa.admin"})));
-    let (status, session, flow, _) = upstream_admin_round_trip(&client, &base).await;
-    assert_eq!(status, 403, "{status}");
+    let (response, session, flow) = upstream_admin_round_trip(&client, &base).await;
+    assert_eq!(response.status().as_u16(), 403);
     assert!(session.is_none(), "a scope string alone signed in");
     assert!(flow.is_some());
 
     // The upstream admin claim signs the admin in, through the built-in client.
     idp.set_claims_patch(Some(json!({"stoa_admin": true})));
-    let (status, session, _, callback) = upstream_admin_round_trip(&client, &base).await;
-    assert_eq!(status, 303, "{callback}");
+    let (response, session, _) = upstream_admin_round_trip(&client, &base).await;
+    // A redirect from the IdP is cross-site. End that navigation with a
+    // document so the next request can carry the Strict session cookie.
+    assert_eq!(response.status().as_u16(), 200);
+    let headers = response.headers();
+    assert!(!headers.contains_key("location"));
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(
+        headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    let cookies = headers.get_all("set-cookie");
+    assert!(cookies.iter().any(|h| {
+        let value = h.to_str().unwrap();
+        value.starts_with("stoa_admin_session=")
+            && value.contains("SameSite=Strict")
+            && value.contains("HttpOnly")
+    }));
+    assert!(cookies.iter().any(|h| {
+        let value = h.to_str().unwrap();
+        value.starts_with("stoa_admin_flow=;") && value.contains("Max-Age=0")
+    }));
+    let callback = response.url().clone();
+    let body = response.text().await.unwrap();
+    assert!(body.contains(r#"<meta http-equiv="refresh" content="0;url=/admin">"#));
+    assert!(body.contains(r#"<a href="/admin">"#));
+    assert!(!body.contains("<script") && !body.contains("<form"));
+    for name in ["code", "state"] {
+        let (_, value) = callback.query_pairs().find(|(k, _)| k == name).unwrap();
+        assert!(!value.is_empty() && !body.contains(value.as_ref()));
+    }
     let session = session.expect("session cookie");
     let page = client
         .get(format!("{base}/admin"))
@@ -2857,13 +2890,13 @@ async fn upstream_admin_signs_in_through_the_built_in_client_only_with_the_claim
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One built-in sign-in against the mock IdP: returns the status of the
+/// One built-in sign-in against the mock IdP: returns the response from the
 /// admin callback, the session cookie it set, and the flow cookie used.
 #[cfg(feature = "knock")]
 async fn upstream_admin_round_trip(
     client: &reqwest::Client,
     base: &str,
-) -> (u16, Option<String>, Option<String>, String) {
+) -> (reqwest::Response, Option<String>, Option<String>) {
     let cookie_of = |resp: &reqwest::Response, name: &str| {
         resp.headers()
             .get_all("set-cookie")
@@ -2921,13 +2954,8 @@ async fn upstream_admin_round_trip(
         req = req.header("cookie", flow);
     }
     let resp = req.send().await.unwrap();
-    let status = resp.status().as_u16();
-    (
-        status,
-        cookie_of(&resp, "stoa_admin_session"),
-        flow,
-        admin_callback,
-    )
+    let session = cookie_of(&resp, "stoa_admin_session");
+    (resp, session, flow)
 }
 
 /// Sends a revocation request; `basic` is an optional `Authorization: Basic` pair.
