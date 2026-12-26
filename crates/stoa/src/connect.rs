@@ -74,6 +74,7 @@ impl Metadata {
         let base = base_url.trim_end_matches('/');
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let get = |url: String| {
             let client = client.clone();

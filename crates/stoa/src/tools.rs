@@ -2166,18 +2166,26 @@ fn find_guidance_section<'a>(
     name: &str,
 ) -> Result<&'a GuidanceSection, String> {
     let wanted = name.trim();
-    sections
+    let mut matches = sections
         .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(wanted))
-        .ok_or_else(|| {
+        .filter(|s| s.name.eq_ignore_ascii_case(wanted));
+    match (matches.next(), matches.next()) {
+        (Some(section), None) => Ok(section),
+        (Some(_), Some(_)) => Err(format!(
+            "ambiguous guidance section '{wanted}'; give the headings distinct names with general.guidance_update"
+        )),
+        _ => {
             let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
             let listed = if names.is_empty() {
                 "none".to_string()
             } else {
                 names.join(", ")
             };
-            format!("unknown guidance section '{wanted}'; sections: {listed}")
-        })
+            Err(format!(
+                "unknown guidance section '{wanted}'; sections: {listed}"
+            ))
+        }
+    }
 }
 
 /// Replace the body under one section heading and leave every other
@@ -2194,13 +2202,24 @@ pub(crate) fn guidance_replace_section(
     }
     let sections = guidance_sections(current);
     let target = find_guidance_section(&sections, section)?;
+    // Match the heading's line ending even in a mixed document. Keep the
+    // existing separator before the next heading (or the final newline).
+    let newline = if current[..target.body].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let old_body = &current[target.body..target.end];
+    let suffix = target.body + old_body.trim_end().len();
     let mut out = String::with_capacity(current.len() + body.len());
     out.push_str(&current[..target.body]);
-    out.push_str(body);
-    if target.end < current.len() {
-        out.push_str("\n\n");
-        out.push_str(&current[target.end..]);
+    for (i, line) in body.lines().enumerate() {
+        if i > 0 {
+            out.push_str(newline);
+        }
+        out.push_str(line);
     }
+    out.push_str(&current[suffix..]);
     let names = |s: &[GuidanceSection]| s.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
     if names(&guidance_sections(&out)) != names(&sections) {
         return Err(
@@ -5309,6 +5328,30 @@ mod guidance_section_tests {
         let err = find_guidance_section(&guidance_sections(GUIDANCE_TEXT), "Nope").unwrap_err();
         assert!(err.contains("unknown guidance section 'Nope'"), "{err}");
         assert!(err.contains("Identity, Reaching others"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_headings_cannot_silently_select_the_first_section() {
+        let text = "Intro\n\nRules\n- First\n\nRULES\n- Second\n\nOther\n- Third";
+        let sections = guidance_sections(text);
+        let err = find_guidance_section(&sections, " rules ").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        let err = guidance_replace_section(text, "Rules", "- New").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(guidance_replace_section(text, "Other", "- New").is_ok());
+    }
+
+    #[test]
+    fn section_edits_follow_the_heading_line_ending_and_keep_existing_separators() {
+        let text = "Intro\n\nRules\r\n- Old\r\n\r\nOther\n- Tail\n";
+        assert_eq!(
+            guidance_replace_section(text, "Rules", "- One\n- Two\r\n- Three").unwrap(),
+            "Intro\n\nRules\r\n- One\r\n- Two\r\n- Three\r\n\r\nOther\n- Tail\n"
+        );
+        assert_eq!(
+            guidance_replace_section(text, "Other", "- One\r\n- Two").unwrap(),
+            "Intro\n\nRules\r\n- Old\r\n\r\nOther\n- One\n- Two\n"
+        );
     }
 
     #[test]

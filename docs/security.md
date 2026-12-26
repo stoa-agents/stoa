@@ -261,6 +261,10 @@ check (`cargo test -p stoa --test docs`).
   token; the pages load no script or external asset and the session cookie is
   HttpOnly and SameSite=Strict.
   `test:admin_ui::mutations_need_same_origin_and_the_csrf_token`
+- Admin forms use the `same-origin` referrer policy so the browser can send
+  its origin on a form submission. A logout request with a null origin is
+  refused even with a valid session and CSRF token.
+  `test:admin_ui::admin_forms_preserve_the_browser_origin_on_same_origin_posts`
 - The admin UI never renders keys, secrets or hashes; a new one is shown once,
   in the response that created it.
   `test:admin_ui::secrets_are_never_rendered_and_one_time_values_show_once`

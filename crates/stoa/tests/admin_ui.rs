@@ -322,6 +322,36 @@ async fn sign_in_requires_stoa_admin() {
 }
 
 #[tokio::test]
+async fn admin_forms_preserve_the_browser_origin_on_same_origin_posts() {
+    let h = spawn().await;
+    let b = h.login(ROOT).await;
+    // A browser submits Origin: null under no-referrer, even for a form
+    // posting back to the same server. A hand-written Origin masks that.
+    for path in ["/admin/login", "/admin", "/admin/registries"] {
+        let mut req = h.client.get(format!("{}{path}", h.base));
+        if path != "/admin/login" {
+            req = req.header("cookie", &b.cookie);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "{path}");
+        assert_eq!(resp.headers()["referrer-policy"], "same-origin", "{path}");
+    }
+    // Keep rejecting opaque origins even with a valid cookie and CSRF token.
+    let csrf = h.csrf(&b).await;
+    let resp = h
+        .client
+        .post(format!("{}/admin/logout", h.base))
+        .header("cookie", &b.cookie)
+        .header("origin", "null")
+        .form(&[("csrf", csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 200);
+}
+
+#[tokio::test]
 async fn session_ends_when_its_key_is_disabled() {
     let h = spawn().await;
     let (_, v) = h

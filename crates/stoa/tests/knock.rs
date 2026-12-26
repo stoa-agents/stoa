@@ -20,6 +20,7 @@ use stoa::util::sha256_hex;
 use stoa::{AppState, build_router};
 
 const ROOT: &str = "root-key-0123456789abcdef";
+const KNOCK_ADMIN: &str = "knock-admin-0123456789abcdef";
 const ALICE: &str = "alice-key-0123456789abcdef"; // knock.send
 const BOB: &str = "bob-key-0123456789abcdef00"; // knock.send
 const SENDER: &str = "sender-key-0123456789abcde"; // knock.send (agent token)
@@ -158,6 +159,7 @@ async fn spawn_harness(rate_per_min: u32) -> Harness {
         {"name": "unscoped", "key_sha256": sha256_hex(UNSCOPED), "scopes": ["opencode.use"]},
         {"name": "openbotter", "key_sha256": sha256_hex(OPENBOT), "scopes": ["openbot"]},
         {"name": "root", "key_sha256": sha256_hex(ROOT), "scopes": ["stoa.admin"]},
+        {"name": "knock-admin", "key_sha256": sha256_hex(KNOCK_ADMIN), "scopes": ["knock.admin"]},
     ]);
     std::fs::write(dir.join("secrets/static-keys.json"), keys.to_string()).unwrap();
     let config = Config {
@@ -311,6 +313,8 @@ async fn temporary_subscriber_renewal_is_explicit_and_owner_only() {
     }
     let renewed = structured(&h.tool(ALICE, renew, request.clone()).await.1);
     assert!(renewed["expires_at"].as_i64().unwrap() >= expiry + 120);
+    let by_admin = structured(&h.tool(KNOCK_ADMIN, renew, request.clone()).await.1);
+    assert!(by_admin["expires_at"].as_i64().unwrap() >= expiry + 120);
     let (_, v) = h
         .tool(
             ALICE,
@@ -552,6 +556,94 @@ async fn webhook_delivery_dedup_and_guardrails() {
 }
 
 #[tokio::test]
+async fn mcp_events_cached_discovery_accepts_two_new_labels() {
+    let h = spawn_harness(60).await;
+    let cb = Arc::new(Mutex::new(Callback::default()));
+    let hook = spawn_callback(cb.clone()).await;
+    let (_, v) = h.rpc(ALICE, "events/list", json!({})).await;
+    let event = &v["result"]["events"][0];
+    assert_eq!(event["name"], "knock.message", "{v}");
+    let schema = &event["inputSchema"];
+    let pattern = schema["properties"]["label"]["pattern"].as_str().unwrap();
+    // Pin the complete shape so a cached enum or another restriction cannot slip through.
+    assert_eq!(
+        schema,
+        &json!({
+            "type": "object", "required": ["label"], "additionalProperties": false,
+            "properties": {"label": {"type": "string", "pattern": pattern}}
+        })
+    );
+    let allowed = regex_automata::meta::Regex::new(pattern).unwrap();
+    for label in ["first.session", "next_Session-2"] {
+        let (_, v) = h
+            .tool(
+                ALICE,
+                "knock.register_subscriber",
+                json!({"label": label, "backend": "mcp-events"}),
+            )
+            .await;
+        assert_eq!(structured(&v)["label"], label, "{v}");
+        let mut params = subscribe_params(&hook, WHSEC);
+        params["arguments"] = json!({"label": label});
+        assert!(allowed.is_match(params["arguments"]["label"].as_str().unwrap()));
+        let (_, v) = h.rpc(ALICE, "events/subscribe", params).await;
+        let id = v["result"]["id"].as_str().unwrap_or_else(|| panic!("{v}"));
+        let (_, receipt) = h.knock_post(Some(SENDER), envelope(label, label)).await;
+        assert_eq!(receipt["status"], "delivered", "{receipt}");
+        let (headers, body) = last_hit(&cb);
+        assert_eq!(headers["x-mcp-subscription-id"], id);
+        assert_eq!(body["name"], "knock.message");
+        assert_eq!(body["data"]["to"], label);
+        assert!(verify_signature(&headers, &body, WHSEC));
+    }
+    assert_eq!(message_hits(&cb).len(), 2);
+}
+
+#[tokio::test]
+async fn mcp_events_subscribe_validates_live_label_and_owner_before_challenge() {
+    let h = spawn_harness(60).await;
+    let cb = Arc::new(Mutex::new(Callback::default()));
+    let hook = spawn_callback(cb.clone()).await;
+    for (label, backend) in [("dot", "mcp-events"), ("mail", "inbox")] {
+        let (_, result) = h
+            .tool(
+                ALICE,
+                "knock.register_subscriber",
+                json!({"label": label, "backend": backend}),
+            )
+            .await;
+        assert_eq!(structured(&result)["label"], label, "{result}");
+    }
+    register_webhook(&h, ALICE, "hook", &hook, json!({})).await;
+    for (key, args, kind) in [
+        (ALICE, json!({}), "invalid_params"),
+        (ALICE, json!({"label": 7}), "invalid_params"),
+        (ALICE, json!({"label": "bad label"}), "invalid_params"),
+        (ALICE, json!({"label": "missing"}), "not_found"),
+        (ALICE, json!({"label": "mail"}), "invalid_params"),
+        (ALICE, json!({"label": "hook"}), "invalid_params"),
+        (BOB, json!({"label": "dot"}), "forbidden"),
+        (ROOT, json!({"label": "dot"}), "insufficient_scope"),
+        (KNOCK_ADMIN, json!({"label": "mail"}), "invalid_params"),
+    ] {
+        let mut params = subscribe_params(&hook, WHSEC);
+        params["arguments"] = args;
+        let (_, v) = h.rpc(key, "events/subscribe", params).await;
+        assert_eq!(v["error"]["data"]["kind"], kind, "{v}");
+    }
+    assert!(challenge_hits(&cb).is_empty());
+    let (_, v) = h
+        .rpc(
+            KNOCK_ADMIN,
+            "events/subscribe",
+            subscribe_params(&hook, WHSEC),
+        )
+        .await;
+    assert!(v["result"]["id"].is_string(), "{v}");
+    assert_eq!(challenge_hits(&cb).len(), 1);
+}
+
+#[tokio::test]
 async fn mcp_events_subscribe_challenge_deliver_and_410() {
     let h = spawn_harness(60).await;
     let cb = Arc::new(Mutex::new(Callback::default()));
@@ -611,9 +703,10 @@ async fn mcp_events_subscribe_challenge_deliver_and_410() {
         .await;
     assert_eq!(structured(&v)["label"], "dot", "{v}");
 
-    // Bob can neither discover nor subscribe to Alice's label.
+    // Bob sees the event type but cannot bind Alice's label.
     let (_, v) = h.rpc(BOB, "events/list", json!({"cursor": null})).await;
-    assert_eq!(v["result"]["events"].as_array().unwrap().len(), 0, "{v}");
+    let bob_event = &v["result"]["events"][0];
+    assert_eq!(bob_event["name"], "knock.message", "{v}");
     let (_, v) = h
         .rpc(BOB, "events/subscribe", subscribe_params(&hook, WHSEC))
         .await;
@@ -624,11 +717,7 @@ async fn mcp_events_subscribe_challenge_deliver_and_410() {
     let event = &v["result"]["events"][0];
     assert_eq!(event["name"], "knock.message", "{v}");
     assert_eq!(event["delivery"], json!(["webhook"]), "{v}");
-    assert_eq!(
-        event["inputSchema"]["properties"]["label"]["enum"],
-        json!(["dot"]),
-        "{v}"
-    );
+    assert_eq!(event, bob_event);
     assert_eq!(event["inputSchema"]["required"], json!(["label"]), "{v}");
     assert_eq!(event["inputSchema"]["additionalProperties"], false, "{v}");
     assert_eq!(

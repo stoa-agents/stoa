@@ -62,13 +62,11 @@ pub const BACKEND_MUSE_GADGET_STUB: &str = "muse-gadget-stub";
 pub const BACKEND_INBOX: &str = "inbox";
 pub const EVENT_KNOCK_MESSAGE: &str = "knock.message";
 
-/// Who may discover/subscribe an event type, and what its filter
-/// argument names. Ownership is per event type, enforced identically
-/// by `events/list` (discovery) and `events/subscribe` (binding).
+/// What an event's filter names and who may bind it at subscription time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventOwnership {
-    /// Filter argument is a subscriber label; only the principal that
-    /// owns the label (admin excepted) may discover or subscribe.
+    /// Discovery describes the label syntax. Only the owning principal
+    /// and client (or a knock admin) can subscribe to a registered label.
     SubscriberLabel,
     /// Filter argument selects a server-side resource (phase 2:
     /// an OpenBot pinned host). There is no per-principal owner: the
@@ -93,18 +91,21 @@ pub struct EventType {
     pub ownership: EventOwnership,
     /// The single filter argument subscribers select by.
     pub filter_argument: &'static str,
-    /// `inputSchema` for the filter arguments, given the values the
-    /// caller owns (label enum for `SubscriberLabel` types).
+    /// `inputSchema` for the filter arguments. Only server filters
+    /// receive an enumeration of selectable values.
     pub input_schema: fn(&[String]) -> Value,
     /// `payloadSchema` advertised in `events/list`.
     pub payload_schema: fn() -> Value,
 }
 
-fn knock_label_input_schema(labels: &[String]) -> Value {
+fn knock_label_input_schema(_: &[String]) -> Value {
+    // Clients may cache this before registering their first subscriber.
+    // Keep the pattern in sync with stoa_wire::validate_label, which
+    // remains authoritative when a client actually subscribes.
     json!({
         "type": "object",
         "properties": {
-            "label": {"type": "string", "enum": labels}
+            "label": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"}
         },
         "required": ["label"],
         "additionalProperties": false
@@ -190,13 +191,10 @@ fn lookup_event<'a>(catalog: &'a [EventType], name: &str) -> KResult<&'a EventTy
         .ok_or_else(|| KnockError::Invalid(format!("unknown event {name}")))
 }
 
-/// `events/list` entries from a catalog: only types whose scope the
-/// caller holds, and only when the caller has at least one value to
-/// select by — owned labels for `SubscriberLabel` types, the hosting
-/// module's server-side values for `ServerFilter` types.
+/// Discovery depends on scopes and available server resources. Subscriber
+/// labels are dynamic and can be looked up with `knock.list_subscribers`.
 fn catalog_events(
     catalog: &[EventType],
-    owned_labels: &[String],
     server_filter_values: &[String],
     has_scope: &(dyn Fn(&str) -> bool + Sync),
 ) -> Vec<Value> {
@@ -204,13 +202,11 @@ fn catalog_events(
         .iter()
         .filter(|e| has_scope(e.required_scope))
         .filter_map(|e| {
-            let values = match e.ownership {
-                EventOwnership::SubscriberLabel => owned_labels,
+            let values: &[String] = match e.ownership {
+                EventOwnership::SubscriberLabel => &[],
+                EventOwnership::ServerFilter if server_filter_values.is_empty() => return None,
                 EventOwnership::ServerFilter => server_filter_values,
             };
-            if values.is_empty() {
-                return None;
-            }
             Some(json!({
                 "name": e.name,
                 "description": e.description,
@@ -1092,28 +1088,6 @@ impl KnockService {
         Ok(out)
     }
 
-    fn owned_labels(&self, principal: &str, client_id: Option<&str>) -> KResult<Vec<String>> {
-        self.purge_expired()?;
-        let conn = self.db.conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT label FROM knock_subscribers WHERE owner_principal=?1 \
-                 AND (owner_client_id IS NULL OR owner_client_id=?2) \
-                 AND (expires_at IS NULL OR expires_at>?3) ORDER BY label",
-            )
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![principal, client_id, self.now()], |r| {
-                r.get::<_, String>(0)
-            })
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| KnockError::Delivery(e.to_string()))?);
-        }
-        Ok(out)
-    }
-
     // ---- send path ----
 
     fn require_current(conn: &Connection, sub: &Subscriber, now: i64) -> KResult<()> {
@@ -1626,17 +1600,15 @@ impl KnockService {
 
     // ---- MCP Events ----
 
-    /// `events/list`: the generic catalog, filtered per event type —
-    /// a caller sees a type only if it holds that type's required
-    /// scope and (label-owned types) owns a label to select by
-    /// (admin: all labels). Shape per OpenAI's MCP Events docs;
+    /// `events/list`: the generic catalog, filtered by scope. Subscriber
+    /// ownership and backend are checked when binding a subscription.
     /// `cursor` is accepted and ignored (the full list always fits
     /// one page, `nextCursor: null`).
     pub fn events_list(
         &self,
-        principal: &str,
-        client_id: Option<&str>,
-        admin: bool,
+        _principal: &str,
+        _client_id: Option<&str>,
+        _admin: bool,
         has_scope: &(dyn Fn(&str) -> bool + Sync),
         params: &Value,
         server_filter_values: &[String],
@@ -1646,15 +1618,7 @@ impl KnockService {
             Some(_) => return invalid("cursor must be a string or null"),
         }
         require_any_event_scope(has_scope)?;
-        let labels = if admin {
-            self.list_subscribers()?
-                .iter()
-                .filter_map(|s| s.get("label").and_then(|v| v.as_str()).map(String::from))
-                .collect()
-        } else {
-            self.owned_labels(principal, client_id)?
-        };
-        let events = catalog_events(event_catalog(), &labels, server_filter_values, has_scope);
+        let events = catalog_events(event_catalog(), server_filter_values, has_scope);
         Ok(json!({"events": events, "nextCursor": Value::Null}))
     }
 
@@ -2367,6 +2331,90 @@ mod tests {
     }
 
     #[test]
+    fn knock_discovery_is_independent_of_registered_labels() {
+        let (svc, dir) = binding_service();
+        let discover = || {
+            let result = svc
+                .events_list(
+                    "alice",
+                    Some("client"),
+                    false,
+                    &|s| s == crate::auth::SCOPE_KNOCK_SEND,
+                    &json!({}),
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(result["events"][0]["name"], EVENT_KNOCK_MESSAGE, "{result}");
+            result["events"][0]["inputSchema"].clone()
+        };
+        let schema = discover();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["label"]));
+        assert_eq!(schema["additionalProperties"], false);
+        let label = &schema["properties"]["label"];
+        assert_eq!(label["type"], "string");
+        assert!(label.get("enum").is_none());
+        let pattern = regex_automata::meta::Regex::new(label["pattern"].as_str().unwrap()).unwrap();
+        for byte in 0..=127u8 {
+            let s = format!("a{}b", char::from(byte));
+            assert_eq!(pattern.is_match(&s), validate_label(&s).is_ok(), "{s:?}");
+        }
+        for s in ["", "-", "à", "bad\n", &"a".repeat(64), &"b".repeat(65)] {
+            assert_eq!(pattern.is_match(s), validate_label(s).is_ok(), "{s:?}");
+        }
+        for (label, backend) in [("one", BACKEND_MCP_EVENTS), ("two", BACKEND_INBOX)] {
+            svc.register_subscriber(
+                "alice",
+                Some("client"),
+                false,
+                label,
+                backend,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(discover(), schema);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn subscription_rejects_other_clients_of_the_same_principal() {
+        let (svc, dir) = binding_service();
+        svc.register_subscriber(
+            "alice",
+            Some("client-a"),
+            false,
+            "private",
+            BACKEND_MCP_EVENTS,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let request = json!({
+            "name": EVENT_KNOCK_MESSAGE, "arguments": {"label": "private"},
+            "delivery": {"mode": "webhook", "url": "invalid-callback", "secret": new_whsec()}
+        });
+        for other in [Some("client-b"), None] {
+            let err = svc
+                .events_subscribe(
+                    "alice",
+                    other,
+                    false,
+                    &|s| s == crate::auth::SCOPE_KNOCK_SEND,
+                    &request,
+                    &[],
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), "forbidden");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn event_catalog_is_generic() {
         // Full catalog: knock.message plus the phase-2 OpenBot
         // channel type, registered through the same machinery.
@@ -2383,10 +2431,6 @@ mod tests {
 
         // A further type registers as a plain catalog entry (test-only)
         // and flows through the same list/scope/ownership machinery.
-        fn dummy_input(labels: &[String]) -> Value {
-            json!({"type": "object", "properties": {
-                "label": {"type": "string", "enum": labels}}})
-        }
         fn dummy_payload() -> Value {
             json!({"type": "object"})
         }
@@ -2396,22 +2440,18 @@ mod tests {
             required_scope: "dummy.scope",
             ownership: EventOwnership::SubscriberLabel,
             filter_argument: "label",
-            input_schema: dummy_input,
+            input_schema: knock_label_input_schema,
             payload_schema: dummy_payload,
         };
         let two = [catalog[0], dummy];
-        let labels = vec!["dot".to_string()];
-
-        // Both scopes held + a label owned: both types discoverable.
-        let events = catalog_events(&two, &labels, &[], &|_| true);
+        // Both scopes held: both types discoverable before registration.
+        let events = catalog_events(&two, &[], &|_| true);
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["name"], "dummy.event");
         assert_eq!(events[1]["delivery"], json!(["webhook"]));
 
         // Per-type scope rule: knock.send alone hides dummy.event.
-        let events = catalog_events(&two, &labels, &[], &|scope| {
-            scope == crate::auth::SCOPE_KNOCK_SEND
-        });
+        let events = catalog_events(&two, &[], &|scope| scope == crate::auth::SCOPE_KNOCK_SEND);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["name"], EVENT_KNOCK_MESSAGE);
         assert_eq!(
@@ -2419,8 +2459,7 @@ mod tests {
             "insufficient_scope"
         );
 
-        // Label ownership rule: no owned label, nothing discoverable.
-        assert!(catalog_events(&two, &[], &[], &|_| true).is_empty());
+        assert!(catalog_events(&two, &[], &|_| false).is_empty());
         assert_eq!(
             lookup_event(&two, "dummy.event").unwrap().name,
             "dummy.event"
@@ -2431,7 +2470,7 @@ mod tests {
         // its input schema enumerates hosts, not labels; storage keys
         // are namespaced so a host id can never alias a label.
         let hosts = vec!["ubuntu7".to_string()];
-        let events = catalog_events(catalog, &[], &hosts, &|scope| {
+        let events = catalog_events(catalog, &hosts, &|scope| {
             scope == crate::auth::SCOPE_OPENBOT
         });
         assert_eq!(events.len(), 1);
@@ -2441,9 +2480,7 @@ mod tests {
             json!(["ubuntu7"])
         );
         assert!(
-            catalog_events(catalog, &[], &[], &|scope| scope
-                == crate::auth::SCOPE_OPENBOT)
-            .is_empty()
+            catalog_events(catalog, &[], &|scope| scope == crate::auth::SCOPE_OPENBOT).is_empty()
         );
         assert_eq!(
             subscription_storage_key(&catalog[1], "ubuntu7"),
