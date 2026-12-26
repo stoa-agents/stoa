@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -450,23 +450,28 @@ impl Db {
         id: &str,
         disabled: bool,
     ) -> Result<bool, OcError> {
-        let conn = self.conn();
-        let sql = format!(
-            "UPDATE {} SET disabled=?1, updated_at=?2 WHERE {}=?3",
-            kind.table(),
-            kind.id_column()
-        );
-        conn.execute(&sql, params![disabled as i64, now_secs(), id])
-            .map(|n| n > 0)
-            .map_err(unavailable)
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        if disabled {
+            guard_last_admin(&tx, kind, id)?;
+        }
+        let changed = write_disabled(&tx, kind, id, disabled)?;
+        tx.commit().map_err(unavailable)?;
+        Ok(changed)
     }
 
     pub fn registry_delete(&self, kind: RegistryKind, id: &str) -> Result<bool, OcError> {
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        guard_last_admin(&tx, kind, id)?;
         let sql = format!("DELETE FROM {} WHERE {}=?1", kind.table(), kind.id_column());
-        conn.execute(&sql, params![id])
-            .map(|n| n > 0)
-            .map_err(unavailable)
+        let changed = tx.execute(&sql, params![id]).map_err(unavailable)?;
+        tx.commit().map_err(unavailable)?;
+        Ok(changed > 0)
     }
 
     /// Run `insert` for one seed kind, once: only while the kind has no
@@ -998,47 +1003,48 @@ pub fn add_callback_range(db: &Db, cidr: &str) -> Result<Value, OcError> {
 }
 
 /// Safeguard: the last active credential that holds `stoa.admin` cannot be
-/// disabled or deleted through the tools or the admin UI, so an administrator
+/// demoted, disabled or deleted through the tools or the admin UI. Take the
+/// SQLite write lock before checking and hold it through the change so two
+/// requests cannot each rely on the other remaining an admin. An administrator
 /// cannot lock every admin path out of a running server. (Local accounts and
 /// IdP claims are not counted: keep one admin key as the break-glass path.
 /// The `stoa admin-key-*` CLI works on the database directly and is not
 /// subject to this check; it is the recovery path.)
-fn guard_last_admin(db: &Db, kind: RegistryKind, id: &str) -> Result<(), OcError> {
-    let holds = |scopes: &[String]| scopes.iter().any(|s| s == SCOPE_STOA_ADMIN);
-    let (target, others) = match kind {
-        RegistryKind::StaticKey => {
-            let keys = db.active_static_keys().map_err(unavailable)?;
-            let target = keys.iter().any(|k| k.name == id && holds(&k.scopes));
-            let others = keys
-                .iter()
-                .filter(|k| k.name != id && holds(&k.scopes))
-                .count()
-                + db.active_machine_clients()
-                    .map_err(unavailable)?
-                    .iter()
-                    .filter(|c| holds(&c.scopes))
-                    .count();
-            (target, others)
-        }
-        RegistryKind::MachineClient => {
-            let clients = db.active_machine_clients().map_err(unavailable)?;
-            let target = clients
-                .iter()
-                .any(|c| c.client_id == id && holds(&c.scopes));
-            let others = clients
-                .iter()
-                .filter(|c| c.client_id != id && holds(&c.scopes))
-                .count()
-                + db.active_static_keys()
-                    .map_err(unavailable)?
-                    .iter()
-                    .filter(|k| holds(&k.scopes))
-                    .count();
-            (target, others)
-        }
+fn guard_last_admin(tx: &Transaction<'_>, kind: RegistryKind, id: &str) -> Result<(), OcError> {
+    let is_key = match kind {
+        RegistryKind::StaticKey => true,
+        RegistryKind::MachineClient => false,
         _ => return Ok(()),
     };
-    if target && others == 0 {
+    // Read both kinds from the writer's snapshot. A key and a client may
+    // have the same name, so the name alone does not identify the target.
+    let mut stmt = tx
+        .prepare(
+            "SELECT 1, name, scopes FROM static_keys WHERE disabled=0
+             UNION ALL
+             SELECT 0, client_id, scopes FROM machine_clients WHERE disabled=0",
+        )
+        .map_err(unavailable)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, bool>(0)?,
+                r.get::<_, String>(1)?,
+                scopes_from(r.get(2)?),
+            ))
+        })
+        .map_err(unavailable)?;
+    let mut target_is_admin = false;
+    for row in rows {
+        let (key, name, scopes) = row.map_err(unavailable)?;
+        if scopes.iter().any(|s| s == SCOPE_STOA_ADMIN) {
+            if key != is_key || name != id {
+                return Ok(());
+            }
+            target_is_admin = true;
+        }
+    }
+    if target_is_admin {
         return Err(OcError::Conflict(format!(
             "{id} is the last active credential with stoa.admin; add another admin key first \
              (or use `stoa admin-key-*` on the host)"
@@ -1053,10 +1059,7 @@ pub fn set_disabled(
     id: &str,
     disabled: bool,
 ) -> Result<Value, OcError> {
-    if disabled {
-        guard_last_admin(db, kind, id)?;
-    }
-    set_disabled_unguarded(db, kind, id, disabled)
+    disabled_result(db.registry_set_disabled(kind, id, disabled)?, id, disabled)
 }
 
 /// Without the last-admin safeguard: for the host-side recovery CLI only.
@@ -1066,7 +1069,31 @@ pub fn set_disabled_unguarded(
     id: &str,
     disabled: bool,
 ) -> Result<Value, OcError> {
-    if db.registry_set_disabled(kind, id, disabled)? {
+    disabled_result(
+        write_disabled(&db.conn(), kind, id, disabled)?,
+        id,
+        disabled,
+    )
+}
+
+fn write_disabled(
+    conn: &Connection,
+    kind: RegistryKind,
+    id: &str,
+    disabled: bool,
+) -> Result<bool, OcError> {
+    let sql = format!(
+        "UPDATE {} SET disabled=?1, updated_at=?2 WHERE {}=?3",
+        kind.table(),
+        kind.id_column()
+    );
+    conn.execute(&sql, params![disabled as i64, now_secs(), id])
+        .map(|n| n > 0)
+        .map_err(unavailable)
+}
+
+fn disabled_result(changed: bool, id: &str, disabled: bool) -> Result<Value, OcError> {
+    if changed {
         Ok(json!({"id": id, "disabled": disabled}))
     } else {
         Err(OcError::NotFound(format!("{id} is not registered")))
@@ -1074,7 +1101,6 @@ pub fn set_disabled_unguarded(
 }
 
 pub fn delete(db: &Db, kind: RegistryKind, id: &str) -> Result<Value, OcError> {
-    guard_last_admin(db, kind, id)?;
     if db.registry_delete(kind, id)? {
         Ok(json!({"id": id, "deleted": true}))
     } else {
@@ -1122,16 +1148,18 @@ pub fn set_scopes(
     scopes: &[String],
 ) -> Result<Value, OcError> {
     let scopes = validate_scopes(scopes)?;
-    if !scopes.iter().any(|s| s == SCOPE_STOA_ADMIN) {
-        guard_last_admin(db, kind.registry(), id)?;
-    }
     let (table, column) = match kind {
         ScopeKind::StaticKey => ("static_keys", "name"),
         ScopeKind::MachineClient => ("machine_clients", "client_id"),
     };
     let now = now_secs();
     let mut conn = db.conn();
-    let tx = conn.transaction().map_err(unavailable)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    if !scopes.iter().any(|s| s == SCOPE_STOA_ADMIN) {
+        guard_last_admin(&tx, kind.registry(), id)?;
+    }
     let (old_json, opted_in): (String, bool) = tx
         .query_row(
             &format!("SELECT scopes, approvals_answer FROM {table} WHERE {column}=?1"),
@@ -1200,6 +1228,60 @@ mod tests {
         assert!(validate_scopes(&["nope".into()]).is_err());
         assert!(validate_scopes(&["stoa.admin".into()]).is_ok());
         assert!(validate_scopes(&["general.edit".into()]).is_ok());
+    }
+
+    #[test]
+    fn competing_admin_changes_recheck_after_the_other_writer_commits() {
+        // Hold a demotion open on a second connection. Commit it precisely when
+        // the contender tries to take the write lock, without racing a timer.
+        static WRITER: std::sync::Mutex<Option<Connection>> = std::sync::Mutex::new(None);
+        let dir = std::env::temp_dir().join(format!("stoa-admin-{}", random_token(8)));
+        let path = dir.join("stoa.sqlite");
+        let db = Db::open(&path).unwrap();
+        let admin = [SCOPE_STOA_ADMIN.to_string()];
+        create_static_key(&db, "key", &admin).unwrap();
+        create_machine_client(&db, "client", &admin).unwrap();
+        db.conn()
+            .busy_handler(Some(|_| {
+                WRITER
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .is_some_and(|conn| conn.execute_batch("COMMIT").is_ok())
+            }))
+            .unwrap();
+
+        for action in ["disable", "delete", "demote"] {
+            let writer = crate::db::open_connection(&path).unwrap();
+            writer
+                .execute_batch(
+                    "UPDATE machine_clients SET scopes='[\"stoa.admin\"]';
+                     BEGIN IMMEDIATE;
+                     UPDATE machine_clients SET scopes='[]';",
+                )
+                .unwrap();
+            *WRITER.lock().unwrap() = Some(writer);
+            let result = match action {
+                "disable" => set_disabled(&db, RegistryKind::StaticKey, "key", true),
+                "delete" => delete(&db, RegistryKind::StaticKey, "key"),
+                _ => set_scopes(&db, "operator", ScopeKind::StaticKey, "key", &[]),
+            };
+            assert!(
+                matches!(&result, Err(OcError::Conflict(msg)) if msg.contains("last active credential")),
+                "{action}: {result:?}"
+            );
+            assert_eq!(db.active_static_keys().unwrap()[0].scopes, admin);
+            assert!(db.active_machine_clients().unwrap()[0].scopes.is_empty());
+        }
+        let audits: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM registry_scope_audit", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(audits, 0);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
