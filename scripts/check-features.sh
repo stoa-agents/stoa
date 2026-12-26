@@ -7,7 +7,7 @@ set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root" || exit 2
 # Keep in step with [features] in crates/stoa/Cargo.toml: this list is checked below.
-FEATURES=(knock openbot muse instabox krino)
+FEATURES=(knock openbot muse instabox krino feedback)
 declared="$(awk '/^\[features\]/{f=1;next} /^\[/{f=0} f && /^[a-z]+ *=/ {print $1}' crates/stoa/Cargo.toml | grep -vx default | sort | tr '\n' ' ')"
 listed="$(printf '%s\n' "${FEATURES[@]}" | sort | tr '\n' ' ')"
 [ "$declared" = "$listed" ] || { echo "check-features: FEATURES is out of date; Cargo.toml declares: $declared" >&2; exit 1; }

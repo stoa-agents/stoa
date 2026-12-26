@@ -73,6 +73,13 @@ pub struct Config {
     pub krino_allow_loopback_http: bool,
     /// Optional hardening profile: master key file (see `hardening`).
     pub hardening_master_key_file: Option<PathBuf>,
+    // feedback module (feature "feedback"): off unless both a target
+    // repository and a token file are set. The token is read from the file
+    // at startup and never stored in settings or logs (see feedback.rs).
+    pub feedback_repo: Option<String>,
+    pub feedback_token_file: Option<PathBuf>,
+    pub feedback_api_base_url: String,
+    pub feedback_rate_per_hour: u32,
 }
 
 /// OAuth client redirect patterns used to seed an empty registry when
@@ -297,6 +304,16 @@ impl Config {
             seed_krino_instances_file: e.get("STOA_SEED_KRINO_INSTANCES_FILE").map(PathBuf::from),
             krino_allow_loopback_http: e.bool("STOA_KRINO_ALLOW_LOOPBACK_HTTP", false),
             hardening_master_key_file: e.get("STOA_HARDENING_MASTER_KEY_FILE").map(PathBuf::from),
+            feedback_repo: e.get("STOA_FEEDBACK_REPO").map(|v| v.trim().to_string()),
+            feedback_token_file: e.get("STOA_FEEDBACK_TOKEN_FILE").map(PathBuf::from),
+            feedback_api_base_url: trim_slash(
+                &e.get("STOA_FEEDBACK_API_BASE_URL")
+                    .unwrap_or_else(|| "https://api.github.com".into()),
+            ),
+            feedback_rate_per_hour: e
+                .get("STOA_FEEDBACK_RATE_PER_HOUR")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5),
         };
         if let Some(key) = &cfg.hardening_master_key_file {
             crate::hardening::check_key_location(key, &cfg.data_dir, cfg.secrets_dir.as_deref())?;
@@ -384,6 +401,10 @@ impl Default for Config {
             seed_krino_instances_file: None,
             krino_allow_loopback_http: false,
             hardening_master_key_file: None,
+            feedback_repo: None,
+            feedback_token_file: None,
+            feedback_api_base_url: "https://api.github.com".into(),
+            feedback_rate_per_hour: 5,
         }
     }
 }
@@ -679,6 +700,30 @@ pub const ENV_VARS: &[EnvVar] = &[
         "false",
         Some("krino"),
         "Allow plain-HTTP loopback Krino endpoints (tests only).",
+    ),
+    var(
+        "STOA_FEEDBACK_REPO",
+        "",
+        Some("feedback"),
+        "Target repository (owner/name) for agent-filed issues; with STOA_FEEDBACK_TOKEN_FILE it enables the feedback module, unset means off.",
+    ),
+    var(
+        "STOA_FEEDBACK_TOKEN_FILE",
+        "",
+        Some("feedback"),
+        "File holding the GitHub token that files issues; read once at startup, never logged or returned.",
+    ),
+    var(
+        "STOA_FEEDBACK_API_BASE_URL",
+        "https://api.github.com",
+        Some("feedback"),
+        "GitHub API base URL; https, or http on loopback (tests only).",
+    ),
+    var(
+        "STOA_FEEDBACK_RATE_PER_HOUR",
+        "5",
+        Some("feedback"),
+        "Submissions allowed per client per hour for feedback.file_issue.",
     ),
 ];
 

@@ -6,6 +6,8 @@ pub mod config;
 pub mod connect;
 pub mod db;
 pub mod doctor;
+#[cfg(feature = "feedback")]
+pub mod feedback;
 pub mod hardening;
 #[cfg(feature = "instabox")]
 pub mod instabox;
@@ -106,6 +108,8 @@ pub struct AppState {
     pub openbot: Arc<openbot::OpenBotModule>,
     #[cfg(feature = "instabox")]
     pub instabox: Arc<instabox::InstaboxService>,
+    #[cfg(feature = "feedback")]
+    pub feedback: Arc<feedback::FeedbackService>,
     #[cfg(feature = "krino")]
     pub krino: Arc<krino::KrinoService>,
     #[cfg(feature = "muse")]
@@ -208,6 +212,14 @@ impl AppState {
                 Duration::from_secs(config.request_timeout_secs.max(60)),
             )),
         ));
+        #[cfg(feature = "feedback")]
+        let feedback = Arc::new(feedback::FeedbackService::from_config(
+            &config,
+            Arc::new(feedback::HttpTransport::new(
+                Duration::from_secs(config.connect_timeout_secs),
+                Duration::from_secs(config.request_timeout_secs.max(60)),
+            )?),
+        )?);
         #[cfg(feature = "krino")]
         let krino = Arc::new(krino::KrinoService::new(
             db.clone(),
@@ -234,6 +246,8 @@ impl AppState {
             openbot,
             #[cfg(feature = "instabox")]
             instabox,
+            #[cfg(feature = "feedback")]
+            feedback,
             #[cfg(feature = "krino")]
             krino,
             #[cfg(feature = "muse")]
@@ -293,6 +307,8 @@ fn initial_challenge_scope() -> String {
     scopes.push(auth::SCOPE_INSTABOX);
     #[cfg(feature = "krino")]
     scopes.push(auth::SCOPE_KRINO_USE);
+    #[cfg(feature = "feedback")]
+    scopes.push(auth::SCOPE_FEEDBACK_USE);
     scopes.join(" ")
 }
 

@@ -15,6 +15,7 @@ localhost
 *.example.net
 *.example.test
 *.example.invalid
+example.invalid
 *.evil.example
 a.example
 h.example
@@ -61,6 +62,9 @@ chatgpt.com
 developers.openai.com
 gadgets.muse.ai
 api.instabox.sh
+api.github.com
+# GitHub's noreply address domain (feedback content rules name it as not personal).
+users.noreply.github.com
 www.standardwebhooks.com
 www.apple.com
 # Google's OAuth redirect hosts, allowed by default as client redirect patterns.
