@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Probe an openbot-enabled image: run it isolated with a disposable static
-# key and a one-host policy (inspect grant only, no peer, no session), then
-# assert the openbot catalog is present (including general.guidance),
+# Probe an openbot-enabled image with disposable keys, mock hosts and
+# fixture sessions. Check a main conversation across page boundaries,
+# then assert the openbot catalog is present (including general.guidance),
 # operations visibility is policy gated (inspect op visible, write op
 # hidden; the send tools are listed because a host is pinned), and
 # events/list exposes openbot.channel_changed for the pinned host.
-# Usage: scripts/probe-openbot-image.sh <image-tag>
+# Usage: scripts/probe-openbot-image.sh <image-tag> [--conversation-only]
 set -euo pipefail
 tag="${1:?usage: probe-openbot-image.sh <image-tag>}"
+# Also run the conversation regression during full verification. It uses
+# only loopback inside the existing image and needs no host ports.
+docker run --rm -i --network none --read-only --tmpfs /tmp:size=32m \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --entrypoint /usr/local/bin/node "$tag" --input-type=module \
+  <"$(dirname "$0")/probe-openbot-conversation.mjs"
+if [ "${2:-}" = --conversation-only ]; then exit 0; fi
+
 work="$(mktemp -d)"
 name="stoa-openbot-probe-$$"
 name2="stoa-openbot-probe2-$$"
