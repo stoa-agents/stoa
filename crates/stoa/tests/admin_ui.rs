@@ -893,3 +893,441 @@ async fn local_admin_session_ends_when_the_account_loses_access() {
         );
     }
 }
+
+// ---------- built-in admin client (sign-in through Stoa's own /authorize) ----------
+
+const ADMIN_UI_CLIENT: &str = "stoa-admin-ui";
+const ADMIN_VERIFIER: &str = "synthetic-admin-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// A query parameter of an absolute URL, decoded.
+fn url_param(url: &str, name: &str) -> String {
+    reqwest::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| panic!("{name} missing in {url}"))
+}
+
+fn url_with(base: &str, path: &str, params: &[(&str, &str)]) -> String {
+    let mut u = reqwest::Url::parse(&format!("{base}{path}")).unwrap();
+    u.query_pairs_mut().extend_pairs(params.iter().copied());
+    u.to_string()
+}
+
+/// The `name=value` pair of a Set-Cookie header with that name.
+fn set_cookie_pair(resp: &reqwest::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with(&format!("{name}=")))
+        .and_then(|v| v.split(';').next())
+        .map(String::from)
+}
+
+fn location(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get("location")
+        .expect("location")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+fn has_session_cookie(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.starts_with("stoa_admin_session=") && !v.starts_with("stoa_admin_session=;"))
+}
+
+impl Harness {
+    /// Start the built-in sign-in in one browser: its flow cookie and the
+    /// `/authorize` URL it is sent to.
+    async fn admin_start(&self) -> (String, String) {
+        let resp = self
+            .client
+            .get(format!("{}/admin/oauth/start", self.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 303);
+        let flow = set_cookie_pair(&resp, "stoa_admin_flow").expect("flow cookie");
+        (flow, location(&resp))
+    }
+
+    /// Submit the local-account form that `/authorize` served for `url`.
+    async fn authorize_local(
+        &self,
+        url: &str,
+        username: &str,
+        password: &str,
+        origin: Option<&str>,
+        decision: &str,
+    ) -> reqwest::Response {
+        let page = self.client.get(url).send().await.unwrap();
+        assert_eq!(page.status().as_u16(), 200, "{url}");
+        let html = page.text().await.unwrap();
+        let (pending, csrf) = (hidden(&html, "pending_id"), hidden(&html, "csrf"));
+        let mut req = self
+            .client
+            .post(format!("{}/authorize/login", self.base))
+            .form(&[
+                ("pending_id", pending.as_str()),
+                ("csrf", csrf.as_str()),
+                ("username", username),
+                ("password", password),
+                ("decision", decision),
+            ]);
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        req.send().await.unwrap()
+    }
+
+    /// The `/authorize` URL of a built-in admin client request with PKCE.
+    fn admin_authorize_url(&self, verifier: &str) -> String {
+        let challenge = stoa::util::sha256_b64url(verifier);
+        url_with(
+            &self.base,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", ADMIN_UI_CLIENT),
+                ("redirect_uri", &format!("{}/admin/callback", self.base)),
+                ("state", "synthetic-state"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("scope", "stoa.admin"),
+            ],
+        )
+    }
+
+    /// Complete the authorization for a local account and return the code.
+    async fn admin_code(&self, username: &str, verifier: &str) -> String {
+        let url = self.admin_authorize_url(verifier);
+        let resp = self
+            .authorize_local(&url, username, LOCAL_PASSWORD, Some(&self.base), "approve")
+            .await;
+        assert_eq!(resp.status().as_u16(), 303);
+        let loc = location(&resp);
+        assert!(
+            loc.starts_with(&format!("{}/admin/callback?", self.base)),
+            "{loc}"
+        );
+        url_param(&loc, "code")
+    }
+
+    /// POST /token as the built-in client.
+    async fn admin_token(&self, code: &str, verifier: &str, redirect: &str) -> (u16, Value) {
+        let resp = self
+            .client
+            .post(format!("{}/token", self.base))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("code_verifier", verifier),
+                ("client_id", ADMIN_UI_CLIENT),
+                ("redirect_uri", redirect),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(json!({})))
+    }
+}
+
+#[tokio::test]
+async fn builtin_client_signs_a_local_admin_in_through_the_authorization_flow() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    let (_, _, login) = h.get(None, "/admin/login").await;
+    assert!(login.contains("action=\"/admin/oauth/start\""), "{login}");
+
+    let (flow, authorize) = h.admin_start().await;
+    assert!(
+        authorize.starts_with(&format!("{}/authorize?", h.base)),
+        "{authorize}"
+    );
+    assert_eq!(url_param(&authorize, "client_id"), ADMIN_UI_CLIENT);
+    assert_eq!(url_param(&authorize, "scope"), "stoa.admin");
+    assert_eq!(url_param(&authorize, "code_challenge_method"), "S256");
+    assert_eq!(
+        url_param(&authorize, "redirect_uri"),
+        format!("{}/admin/callback", h.base)
+    );
+
+    // The credential form is same-origin only: no code without the Origin.
+    let resp = h
+        .authorize_local(&authorize, "ada", LOCAL_PASSWORD, None, "approve")
+        .await;
+    assert_eq!(resp.status().as_u16(), 403);
+    let resp = h
+        .authorize_local(&authorize, "ada", LOCAL_PASSWORD, Some(&h.base), "approve")
+        .await;
+    assert_eq!(resp.status().as_u16(), 303);
+    let callback = location(&resp);
+    assert!(
+        callback.starts_with(&format!("{}/admin/callback?", h.base)),
+        "{callback}"
+    );
+    assert!(
+        !url_param(&callback, "state").is_empty(),
+        "the state is echoed back"
+    );
+
+    // The browser that started the flow completes it.
+    let resp = h
+        .client
+        .get(&callback)
+        .header("cookie", &flow)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    assert_eq!(location(&resp), "/admin");
+    let cleared = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .any(|v| v.to_str().unwrap().starts_with("stoa_admin_flow=;"));
+    assert!(cleared, "the flow cookie is cleared on completion");
+    let b = browser_of(resp);
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 200);
+    assert_eq!(h.get(Some(&b), "/admin/registries").await.0, 200);
+    // Changes need the session's CSRF token, like every other sign-in.
+    let csrf = h.csrf(&b).await;
+    let (status, ..) = h
+        .act(
+            &b,
+            Some(&h.base),
+            &csrf,
+            &[
+                ("action", "add_redirect_pattern"),
+                ("value", "https://app.example.test/cb"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 303);
+}
+
+#[tokio::test]
+async fn builtin_admin_sign_in_rejects_bad_state_wrong_browser_and_replayed_callbacks() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    let (flow_a, authorize_a) = h.admin_start().await;
+    let (flow_b, _) = h.admin_start().await;
+    let resp = h
+        .authorize_local(
+            &authorize_a,
+            "ada",
+            LOCAL_PASSWORD,
+            Some(&h.base),
+            "approve",
+        )
+        .await;
+    let callback_a = location(&resp);
+
+    // A state this server never issued: refused, even from the right browser.
+    let forged = format!(
+        "{}/admin/callback?code=synthetic-code&state=never-issued",
+        h.base
+    );
+    let resp = h
+        .client
+        .get(&forged)
+        .header("cookie", &flow_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    assert!(!has_session_cookie(&resp));
+
+    // Flow A's callback from browser B (another flow's cookie): refused.
+    let resp = h
+        .client
+        .get(&callback_a)
+        .header("cookie", &flow_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    assert!(!has_session_cookie(&resp));
+
+    // The attempt used up the flow: the same callback is refused even from A.
+    let resp = h
+        .client
+        .get(&callback_a)
+        .header("cookie", &flow_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    assert!(!has_session_cookie(&resp));
+    let (status, _, _) = h.get(None, "/admin").await;
+    assert_eq!(status, 303, "no session was started");
+}
+
+#[tokio::test]
+async fn builtin_client_codes_are_single_use_and_pkce_and_redirect_bound() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    let redirect = format!("{}/admin/callback", h.base);
+
+    let code = h.admin_code("ada", ADMIN_VERIFIER).await;
+    let (status, body) = h
+        .admin_token(
+            &code,
+            "synthetic-wrong-verifier-0123456789abcdefghijklmnop",
+            &redirect,
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_grant"))
+    );
+
+    let code = h.admin_code("ada", ADMIN_VERIFIER).await;
+    let (status, body) = h
+        .admin_token(&code, ADMIN_VERIFIER, &format!("{}/elsewhere", h.base))
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_grant"))
+    );
+
+    let code = h.admin_code("ada", ADMIN_VERIFIER).await;
+    let (status, body) = h.admin_token(&code, ADMIN_VERIFIER, &redirect).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["scope"], "stoa.admin");
+    assert!(
+        body.get("refresh_token").is_none(),
+        "the admin UI gets no refresh token"
+    );
+    let access = body["access_token"].as_str().unwrap();
+    assert!(
+        h.names(access)
+            .await
+            .iter()
+            .any(|n| n.starts_with("admin."))
+    );
+
+    // A used code is refused.
+    let (status, body) = h.admin_token(&code, ADMIN_VERIFIER, &redirect).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_grant"))
+    );
+}
+
+#[tokio::test]
+async fn only_the_builtin_admin_client_can_be_granted_stoa_admin() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    h.add_local_account("grace", &["opencode.use"]);
+
+    // A dynamically registered client redirected to the admin callback itself.
+    let reg = h
+        .client
+        .post(format!("{}/register", h.base))
+        .json(&json!({
+            "redirect_uris": [format!("{}/admin/callback", h.base)],
+            "token_endpoint_auth_method": "none",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status().as_u16(), 201);
+    let dynamic: Value = reg.json().await.unwrap();
+    let dynamic_id = dynamic["client_id"].as_str().unwrap();
+    let challenge = stoa::util::sha256_b64url(ADMIN_VERIFIER);
+    let url = url_with(
+        &h.base,
+        "/authorize",
+        &[
+            ("response_type", "code"),
+            ("client_id", dynamic_id),
+            ("redirect_uri", &format!("{}/admin/callback", h.base)),
+            ("state", "synthetic-state"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("scope", "stoa.admin"),
+        ],
+    );
+    let resp = h
+        .authorize_local(&url, "ada", LOCAL_PASSWORD, Some(&h.base), "approve")
+        .await;
+    let loc = location(&resp);
+    assert!(
+        loc.contains("error=access_denied") && !loc.contains("code="),
+        "{loc}"
+    );
+
+    // The same account through the built-in client, with the wrong account type.
+    let (flow, authorize) = h.admin_start().await;
+    let resp = h
+        .authorize_local(
+            &authorize,
+            "grace",
+            LOCAL_PASSWORD,
+            Some(&h.base),
+            "approve",
+        )
+        .await;
+    let callback = location(&resp);
+    assert!(
+        callback.contains("error=access_denied") && !callback.contains("code="),
+        "{callback}"
+    );
+    let resp = h
+        .client
+        .get(&callback)
+        .header("cookie", &flow)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+    assert!(!has_session_cookie(&resp));
+
+    // A denied consent starts no session either.
+    let (flow, authorize) = h.admin_start().await;
+    let resp = h
+        .authorize_local(&authorize, "ada", LOCAL_PASSWORD, Some(&h.base), "deny")
+        .await;
+    let callback = location(&resp);
+    assert!(callback.contains("error=access_denied"), "{callback}");
+    let resp = h
+        .client
+        .get(&callback)
+        .header("cookie", &flow)
+        .send()
+        .await
+        .unwrap();
+    assert!(!has_session_cookie(&resp));
+}
+
+#[tokio::test]
+async fn builtin_admin_session_ends_when_the_account_is_disabled() {
+    let h = spawn_with(|c| c.local_auth_enabled = true).await;
+    h.add_local_account("ada", &["stoa.admin"]);
+    let (flow, authorize) = h.admin_start().await;
+    let resp = h
+        .authorize_local(&authorize, "ada", LOCAL_PASSWORD, Some(&h.base), "approve")
+        .await;
+    let resp = h
+        .client
+        .get(location(&resp))
+        .header("cookie", &flow)
+        .send()
+        .await
+        .unwrap();
+    let b = browser_of(resp);
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 200);
+    assert!(h.state.db.set_local_disabled("ada", true).unwrap());
+    // The next request ends the session, as for any local-account sign-in.
+    assert_eq!(h.get(Some(&b), "/admin").await.0, 303);
+    assert_eq!(h.get(Some(&b), "/admin/registries").await.0, 303);
+}

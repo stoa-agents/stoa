@@ -15,8 +15,8 @@ use crate::auth::SCOPE_MUSE_CHAT;
 use crate::auth::{
     Claims, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_FEEDBACK_USE, SCOPE_INSTABOX,
     SCOPE_INSTABOX_ADMIN, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_KRINO_ADMIN, SCOPE_KRINO_USE,
-    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, admin_of, issue_downstream_local_token,
-    issue_downstream_token, validate_issuer_jwt,
+    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_STOA_ADMIN, SCOPE_USE, admin_of,
+    issue_downstream_local_token, issue_downstream_token, validate_issuer_jwt,
 };
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
@@ -77,6 +77,44 @@ fn grant_scopes(requested: &[String], entitled_all: &[String]) -> Vec<String> {
         }
     }
     granted
+}
+
+/// The built-in first-party client of the admin UI. Its id is fixed and it is
+/// not stored: `/authorize` and `/token` resolve this id to
+/// `builtin_admin_client`, so no dynamically registered, static or machine
+/// client can be it. It is the only client that can be granted `stoa.admin`
+/// through the authorization flow (see `admin_ui_grant`).
+pub const ADMIN_UI_CLIENT_ID: &str = "stoa-admin-ui";
+
+fn builtin_admin_client(cfg: &crate::config::Config) -> OAuthClient {
+    OAuthClient {
+        client_id: ADMIN_UI_CLIENT_ID.to_string(),
+        client_name: Some("Stoa admin UI".to_string()),
+        redirect_uris: vec![format!("{}/admin/callback", cfg.base_url)],
+        token_endpoint_auth_method: "none".to_string(),
+        secret_sha256: None,
+    }
+}
+
+/// The client a `client_id` names: the built-in admin UI client, or a client
+/// stored in the database.
+fn resolve_client(state: &AppState, client_id: &str) -> anyhow::Result<Option<OAuthClient>> {
+    if client_id == ADMIN_UI_CLIENT_ID {
+        return Ok(Some(builtin_admin_client(&state.config)));
+    }
+    state.db.get_client(client_id)
+}
+
+/// `stoa.admin` for the built-in admin UI client only, and only when the
+/// request asks for it and the identity is entitled to it (a local account
+/// holding it, or an upstream `stoa_admin` claim). Every other client is
+/// denied through `grant_scopes` or `local_grant_scopes`, which never grant it.
+pub(crate) fn admin_ui_grant(requested: &[String], entitled: bool) -> Vec<String> {
+    if entitled && requested.iter().any(|s| s == SCOPE_STOA_ADMIN) {
+        vec![SCOPE_STOA_ADMIN.to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
@@ -320,7 +358,7 @@ pub async fn authorize(
             "client_id required",
         );
     };
-    let client = match state.db.get_client(&client_id) {
+    let client = match resolve_client(&state, &client_id) {
         Ok(Some(c)) => c,
         _ => {
             return oauth_error(
@@ -603,7 +641,12 @@ pub async fn local_login(
             }
             Err(LocalSignInError::Invalid) => return generic_invalid_credentials(),
         };
-    let granted = local_grant_scopes(&pending.requested_scopes, &acct.allowed_scopes);
+    let granted = if pending.client_id == ADMIN_UI_CLIENT_ID {
+        let entitled = acct.allowed_scopes.iter().any(|s| s == SCOPE_STOA_ADMIN);
+        admin_ui_grant(&pending.requested_scopes, entitled)
+    } else {
+        local_grant_scopes(&pending.requested_scopes, &acct.allowed_scopes)
+    };
     if granted.is_empty() {
         let _ = state.db.delete_pending(&pending.id);
         return with_no_store(redirect_with_error(&pending, "access_denied"));
@@ -859,7 +902,13 @@ pub async fn callback(
     // Requesting a module admin implies its use scope; requesting only
     // knock.send must not also grant opencode.use, and approvals.answer
     // is never granted unless explicitly requested (see grant_scopes).
-    let granted = grant_scopes(&pending.requested_scopes, &claims.scopes());
+    let granted = if pending.client_id == ADMIN_UI_CLIENT_ID {
+        // The upstream admin claim is the entitlement, as documented for the
+        // scope mapping of stoa.admin; a scope string alone is not enough.
+        admin_ui_grant(&pending.requested_scopes, claims.stoa_admin == Some(true))
+    } else {
+        grant_scopes(&pending.requested_scopes, &claims.scopes())
+    };
     // Scope-level observability for grant diagnosis (round-2 trace): scope
     // names and boolean present/absent flags only — never the subject,
     // token material, or claim values beyond those flags.
@@ -1086,7 +1135,17 @@ pub async fn token(
                     "client_id mismatch",
                 );
             }
-            let Ok(Some(client)) = state.db.get_client(&record.client_id) else {
+            // Defence in depth: only the built-in admin client holds stoa.admin.
+            if record.client_id != ADMIN_UI_CLIENT_ID
+                && record.scopes.iter().any(|s| s == SCOPE_STOA_ADMIN)
+            {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_scope",
+                    "stoa.admin not granted",
+                );
+            }
+            let Ok(Some(client)) = resolve_client(&state, &record.client_id) else {
                 return invalid_client();
             };
             if !client_authenticated(&client, basic.as_ref(), form.client_secret.as_deref()) {
@@ -1126,12 +1185,15 @@ pub async fn token(
                     );
                 }
             };
+            // The admin UI signs in once and keeps no refresh token: its session
+            // is the bound lifetime, re-checked as described in docs/security.md.
+            let with_refresh = record.client_id != ADMIN_UI_CLIENT_ID;
             token_response(
                 &state,
                 &record.subject,
                 &record.client_id,
                 &record.scopes,
-                true,
+                with_refresh,
                 local,
             )
         }
@@ -1292,6 +1354,21 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn admin_ui_grant_is_only_requested_and_entitled_stoa_admin() {
+        let req = strings(&["stoa.admin"]);
+        assert_eq!(admin_ui_grant(&req, true), strings(&["stoa.admin"]));
+        assert!(admin_ui_grant(&req, false).is_empty());
+        assert!(admin_ui_grant(&strings(&["opencode.use"]), true).is_empty());
+        // The general grant never gives stoa.admin, even when it is entitled.
+        let entitled = strings(&["stoa.admin", "opencode.use"]);
+        assert!(
+            !grant_scopes(&req, &entitled)
+                .iter()
+                .any(|s| s == SCOPE_STOA_ADMIN)
+        );
     }
 
     #[test]

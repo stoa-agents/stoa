@@ -2640,3 +2640,133 @@ async fn public_registration_is_unchanged_and_unknown_methods_are_refused() {
         "invalid_client_metadata"
     );
 }
+
+/// The built-in admin client through an upstream identity provider: the
+/// upstream `stoa_admin` claim is the entitlement, and an echoed scope string
+/// alone does not grant `stoa.admin`.
+#[cfg(feature = "knock")]
+#[tokio::test]
+async fn upstream_admin_signs_in_through_the_built_in_client_only_with_the_claim() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let dir = std::env::temp_dir().join(format!("stoa-test-{}", rand_suffix()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let config = Config {
+        base_url: base.clone(),
+        resource_url: format!("{base}/mcp"),
+        data_dir: dir.join("data"),
+        auth_disabled: false,
+        upstream_issuer: Some(issuer),
+        upstream_client_id: Some("stoa".into()),
+        allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
+        ..Config::default()
+    };
+    let state = AppState::new(config).unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // The scope string alone is not an entitlement.
+    idp.set_claims_patch(Some(json!({"scope": "openid stoa.admin"})));
+    let (status, session, flow, _) = upstream_admin_round_trip(&client, &base).await;
+    assert_eq!(status, 403, "{status}");
+    assert!(session.is_none(), "a scope string alone signed in");
+    assert!(flow.is_some());
+
+    // The upstream admin claim signs the admin in, through the built-in client.
+    idp.set_claims_patch(Some(json!({"stoa_admin": true})));
+    let (status, session, _, callback) = upstream_admin_round_trip(&client, &base).await;
+    assert_eq!(status, 303, "{callback}");
+    let session = session.expect("session cookie");
+    let page = client
+        .get(format!("{base}/admin"))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status().as_u16(), 200);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One built-in sign-in against the mock IdP: returns the status of the
+/// admin callback, the session cookie it set, and the flow cookie used.
+#[cfg(feature = "knock")]
+async fn upstream_admin_round_trip(
+    client: &reqwest::Client,
+    base: &str,
+) -> (u16, Option<String>, Option<String>, String) {
+    let cookie_of = |resp: &reqwest::Response, name: &str| {
+        resp.headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with(&format!("{name}=")) && !v.contains("Max-Age=0"))
+            .and_then(|v| v.split(';').next())
+            .map(String::from)
+    };
+    let location = |resp: &reqwest::Response| {
+        resp.headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    let resp = client
+        .get(format!("{base}/admin/oauth/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    let flow = cookie_of(&resp, "stoa_admin_flow");
+    let authorize = location(&resp);
+    let html = client
+        .get(&authorize)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/authorize/consent"))
+        .form(&[
+            ("pending_id", extract_hidden(&html, "pending_id").as_str()),
+            ("csrf", extract_hidden(&html, "csrf").as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    let upstream = location(&resp);
+    let resp = client.get(&upstream).send().await.unwrap();
+    let to_client = client.get(location(&resp)).send().await.unwrap();
+    let admin_callback = location(&to_client);
+    assert!(
+        admin_callback.starts_with(&format!("{base}/admin/callback?")),
+        "{admin_callback}"
+    );
+    let mut req = client.get(&admin_callback);
+    if let Some(flow) = &flow {
+        req = req.header("cookie", flow);
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    (
+        status,
+        cookie_of(&resp, "stoa_admin_session"),
+        flow,
+        admin_callback,
+    )
+}

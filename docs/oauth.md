@@ -55,6 +55,35 @@ username/password form instead of an IdP redirect (accounts in SQLite,
 Argon2id). Put it behind a TLS proxy and list that proxy in
 `STOA_TRUSTED_PROXIES`; HTTPS is required except for direct loopback use.
 
+## Admin UI sign-in
+
+The admin page signs in through this same authorization server, as the
+built-in client `stoa-admin-ui`. The client id is fixed and never stored: it has
+no secret, uses PKCE and redirects only to `$STOA_BASE_URL/admin/callback`, and
+it gets no refresh token. The page's "Sign in" button runs the normal
+authorization-code flow against `/authorize`, so the sign-in methods are the
+ones the operator configured (local accounts, or the identity provider). The
+callback exchanges the code at `/token` and starts the UI session.
+
+Only this client can be granted `stoa.admin` through OAuth, and only to an
+identity that holds it already:
+
+- a local account whose allowed scopes include `stoa.admin`;
+- an upstream identity whose token carries the boolean `stoa_admin` claim, the
+  scope mapping described above. A scope string that echoes `stoa.admin` is not
+  enough.
+
+A dynamically registered client that asks for `stoa.admin` gets
+`access_denied`, whatever its redirect URI. Machine clients and static keys keep
+their existing grants; the built-in client does not change them.
+
+The sessions differ in how they are re-checked. A local account is read on every
+admin request, so disabling it, its expiry, a password reset or losing
+`stoa.admin` ends the session on the next request. An upstream identity is not
+read again: its session lasts one hour, is held in memory, and is not ended by
+revoking the person at the identity provider until that hour passes. Use a local
+account for an admin who must lose access at once.
+
 ## Machine access
 
 In order of preference: trusted-issuer JWTs (`STOA_TRUSTED_ISSUERS`),
