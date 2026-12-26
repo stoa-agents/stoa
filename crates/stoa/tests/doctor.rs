@@ -358,10 +358,20 @@ async fn the_openbot_policy_probe_reports_the_database_as_its_source() {
     );
 
     // A pinned host in the database is reported, and nothing is seeded from a file.
-    let db = stoa::db::Db::open(&data.join("stoa.sqlite")).unwrap();
-    stoa::openbot::ensure_policy_schema(&db).unwrap();
-    stoa::openbot::set_host(&db, "ops", "one", Some(&"e".repeat(64))).unwrap();
-    drop(db);
+    // The tables are the OpenBot module's own, so write them directly: this
+    // test must build without the openbot feature.
+    let conn = rusqlite::Connection::open(data.join("stoa.sqlite")).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE openbot_hosts(host_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+           required INTEGER NOT NULL DEFAULT 1, updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL);
+         CREATE TABLE openbot_grants(host_id TEXT NOT NULL, client_id TEXT NOT NULL,
+           operations TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL,
+           PRIMARY KEY(host_id, client_id));
+         INSERT INTO openbot_hosts VALUES('one', '{}', 1, 'ops', 1);",
+        "e".repeat(64)
+    ))
+    .unwrap();
+    drop(conn);
     let report = run(lookup(vars_for(&data))).await;
     let probe = report
         .probes
