@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Probe a knock-enabled image: run it isolated with a disposable static key,
 # assert initialize advertises capabilities.events, tools/list contains
-# knock.send, and events/list exposes knock.message for an owned label.
+# knock.send, and events/list exposes knock.message before label registration.
 # Usage: scripts/probe-knock-image.sh <image-tag>
 set -euo pipefail
 tag="${1:?usage: probe-knock-image.sh <image-tag>}"
@@ -50,13 +50,13 @@ rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"
   >"$work/initialize.json"
 rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   >"$work/tools.json"
-rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"knock.register_subscriber","arguments":{"label":"probe","backend":"mcp-events"}}}' \
-  >"$work/register.json"
-rpc '{"jsonrpc":"2.0","id":4,"method":"events/list","params":{"cursor":null}}' \
+rpc '{"jsonrpc":"2.0","id":3,"method":"events/list","params":{"cursor":null}}' \
   >"$work/events.json"
+rpc '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"knock.register_subscriber","arguments":{"label":"probe","backend":"mcp-events"}}}' \
+  >"$work/register.json"
 
 python3 - "$work" <<'PY'
-import json, sys
+import json, re, sys
 work = sys.argv[1]
 init = json.load(open(f"{work}/initialize.json"))
 assert init["result"]["capabilities"].get("events") == {}, init
@@ -71,6 +71,8 @@ events = json.load(open(f"{work}/events.json"))
 ev = events["result"]["events"]
 knock = [e for e in ev if e["name"] == "knock.message"]
 assert len(knock) == 1, events
-assert knock[0]["inputSchema"]["properties"]["label"]["enum"] == ["probe"], events
+label = knock[0]["inputSchema"]["properties"]["label"]
+assert label["type"] == "string" and "enum" not in label, events
+assert re.fullmatch(label["pattern"], reg["result"]["structuredContent"]["label"]), events
 print("knock probe OK: capabilities.events, knock tools, knock.message event")
 PY
