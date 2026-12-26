@@ -173,7 +173,7 @@ pub async fn register(
         );
     }
     // Every attempt past the facade check counts, valid or not.
-    let source = client_ip_key(cfg, &headers, peer);
+    let source = crate::register_limit::source_key(&client_ip_key(cfg, &headers, peer));
     if let Err(retry_after) = state.register_limit.reserve(&source) {
         let mut resp = oauth_error(
             StatusCode::TOO_MANY_REQUESTS,

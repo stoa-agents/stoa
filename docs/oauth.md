@@ -23,8 +23,13 @@ registration response. Stoa keeps only its hash, and `/token` requires that
 secret, through the method the client registered, for the authorization-code
 and refresh grants, and `/revoke` requires it too. `/revoke` revokes only
 refresh tokens issued to the calling client. Registration is rate-limited per
-source address and capped in total (see `STOA_REGISTER_RATE_PER_HOUR` and
-`STOA_REGISTER_MAX_CLIENTS`).
+source address (an IPv6 source by its /64) and capped in total (see
+`STOA_REGISTER_RATE_PER_HOUR` and `STOA_REGISTER_MAX_CLIENTS`). The cap counts
+the dynamically registered clients; registered clients do not expire, so an
+operator whose server answers `403 registration_closed` raises
+`STOA_REGISTER_MAX_CLIENTS` and restarts. Behind a reverse proxy, set
+`STOA_TRUSTED_PROXIES`, otherwise every registration comes from the proxy's
+address and shares one limit.
 
 ## Authentik setup
 

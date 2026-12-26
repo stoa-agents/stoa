@@ -7,6 +7,7 @@
 //! addresses cannot reset another source's counter.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,23 @@ impl RegisterLimiter {
     }
 }
 
+/// Rate-limit key for a source address: an IPv6 address is reduced to its /64,
+/// since one subscriber commonly controls a whole /64 and could otherwise use
+/// a fresh address per request. Anything that is not an IP is kept as is.
+pub fn source_key(source: &str) -> String {
+    match source.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let mut octets = v6.octets();
+                octets[8..].fill(0);
+                format!("{}/64", Ipv6Addr::from(octets))
+            }
+        },
+        _ => source.to_string(),
+    }
+}
+
 fn retry_secs(wait: Duration) -> u64 {
     wait.as_millis().div_ceil(1000).max(1) as u64
 }
@@ -76,6 +94,18 @@ fn retry_secs(wait: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_sources_share_a_slash_64() {
+        assert_eq!(
+            source_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"),
+            source_key("2001:db8:1:2::1")
+        );
+        assert_ne!(source_key("2001:db8:1:2::1"), source_key("2001:db8:1:3::1"));
+        assert_eq!(source_key("::ffff:192.0.2.9"), "192.0.2.9");
+        assert_eq!(source_key("192.0.2.9"), "192.0.2.9");
+        assert_eq!(source_key("unknown"), "unknown");
+    }
 
     #[test]
     fn per_source_limit_then_retry_after_counts_down() {

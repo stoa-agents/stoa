@@ -2846,6 +2846,16 @@ async fn public_client_presenting_a_secret_is_refused_on_token_and_revoke() {
         .expect("authorization code");
     let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Post("")).await;
     assert!(resp.status().is_success(), "{}", resp.status());
+
+    // So is HTTP Basic with the client_id and an empty password.
+    let code = authorize_for_code(&h.client, &h.base, &id, "opencode.use")
+        .await
+        .expect("authorization code");
+    let resp = exchange_code(&h.client, &h.base, &id, &code, TokenAuth::Basic("")).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let refresh = refresh_token_for(&h, &id, None).await;
+    let resp = revoke_with(&h, &[("token", refresh.as_str())], Some((id.as_str(), ""))).await;
+    assert_eq!(resp.status().as_u16(), 200, "empty Basic password on revoke");
 }
 
 #[tokio::test]
