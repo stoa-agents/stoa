@@ -5243,6 +5243,7 @@ mod guidance_section_tests {
                 "Assignments",
                 "Failure and retry",
                 "Shared test machines",
+                "Feedback",
             ]
         );
     }
