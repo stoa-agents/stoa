@@ -54,6 +54,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "openbot-check",
         "Print the OpenBot account and host status as JSON.",
     ),
+    (
+        "--version | -V",
+        "Print the package version and source commit (unknown if unavailable).",
+    ),
     ("--help", "Print this list."),
 ];
 

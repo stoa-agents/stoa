@@ -1,13 +1,17 @@
 # knockd
 
-A small sidecar that gives an agent a live **knock** inbox on Stoa.
+A companion to Stoa that queues notifications for terminal agents. One running
+`knockd serve` can handle several independent inboxes under the same OS user.
+Start with [Claude Code and Codex CLI on one listener](../../docs/cli-inboxes.md)
+for installation, permissions and a complete two-way test.
 
-stoa's `mcp-events` knock backend delivers each knock as a signed
+For callbacks, Stoa's `mcp-events` backend delivers each knock as a signed
 [Standard Webhooks](https://www.standardwebhooks.com/) POST to a public
 callback URL (`events/subscribe` with `delivery.mode = "webhook"`).
 knockd receives those POSTs, verifies them and spools them to disk. An agent
 blocks on `knockd wait`, which exits as soon as a knock is there, so the agent
-is woken only when a message actually arrives and spends nothing while idle.
+wait completes when a message arrives. [Polling](#polling-mode) instead fetches
+messages over outbound HTTPS and uses the same local queues.
 
 ```
 stoa --signed POST--> public https URL (cloudflared) --> knockd serve --> spool/new
@@ -19,10 +23,11 @@ stoa --signed POST--> public https URL (cloudflared) --> knockd serve --> spool/
 
 | Command | What it does |
 |---|---|
+| `knockd --version` | Prints the package version and source revision when available |
 | `knockd init --label L --callback https://host/knock --server URL [--listen 127.0.0.1:8787]` (`--server` is required the first time; re-running keeps the configured one) | Writes the config and generates a `whsec_` signing secret |
-| `knockd login [--port 8791]` | Registers its own public OAuth client (DCR + PKCE), runs a one-time browser sign-in, then claims the label with backend `mcp-events` |
+| `knockd login [--port 8791]` | Registers its own public OAuth client (DCR + PKCE), signs in through the browser, then claims every configured label as `mcp-events` (callback) or `inbox` (polling) |
 | `knockd claim [--label L]` | Claims labels with the token a previous `login` stored. HTTP only, never a browser; with no usable token it exits non-zero and says to run `login` |
-| `knockd serve [--no-subscribe]` | Runs the receiver: answers the subscription challenge, verifies signatures (±5 min), de-duplicates by event id and spools. It (re)subscribes on start with `ttlMs: null`, so the subscription never expires. It reloads `config.json` while running (see below) |
+| `knockd serve [--no-subscribe]` | Receives callbacks and polls configured inboxes. On startup it subscribes callback labels with `ttlMs: null` (no expiry) unless you pass `--no-subscribe`. It verifies signatures, deduplicates event IDs, stores messages and reloads `config.json` while running |
 | `knockd subscribe` | (Re)subscribes by hand while `serve` is running (stored token, no browser) |
 | `knockd wait [--label L] [--timeout SECS] [--peek]` | Prints one `KNOCK {json}` line per pending knock and exits 0. Exits 3 on timeout |
 | `knockd release --label L` | Gives up the listener hold after a knock |
@@ -111,7 +116,21 @@ On Windows, `claude`/`codex` must resolve to an `.exe`; for npm `.cmd` shims, pu
 
 **Prompt.** Per knock: `Knock from <from.label> via knockd inbox <L> (correlation <id>, event <event_id>, <timestamp>). <from.label> asks: <prompt>. Context: <refs>. Reply by knock_send to <reply.label> with correlation_id <id>.`, one paragraph per pending knock.
 
-**Install (Windows).** `scripts/install-windows.ps1` (elevated PowerShell, run by you as the user that owns the Claude/Codex logins; it aborts if the elevated account differs from `-User`) registers the tunnel service and `knockd serve` as a task **under your own account, at logon, RunLevel Limited, restarting on failure**. Paths default to `%USERPROFILE%` locations; pass `-Knockd`, `-KnockdHome`, `-TunnelConfig`, `-TunnelName` to change them. If an older SYSTEM task named `knockd` exists, the script says so, stops it and replaces it; this happens only when you run the script, so review it first. After registering it checks the task result and that the port from `config.json` is bound by the *new* process, and warns if an old serve still holds it.
+### Windows logon task with a Cloudflare tunnel
+
+For an existing Cloudflare tunnel, [install-windows.ps1](scripts/install-windows.ps1)
+registers the tunnel service and a `knockd serve` task under your account at
+logon, with limited privileges and restart on failure. It expects an existing
+executable, initialized home and tunnel configuration. For polling alone you
+can simply run `knockd serve` without this installer.
+
+Review the script before running it. It changes the tunnel service and replaces
+any existing `knockd` task, including an older SYSTEM task. Run in elevated
+PowerShell as the owner of the CLI logins. The script aborts if that account
+differs from `-User`. Paths default to `%USERPROFILE%` locations. Override them
+with `-Knockd`, `-KnockdHome`, `-Cloudflared`, `-TunnelConfig` and `-TunnelName`.
+After registration it checks the task result and that the new process owns
+the configured port.
 
 - **No console window.** knockd is a console program (agents read its stdout), so the task starts it through `conhost.exe --headless` (Windows 10 1809+/11): no window, nothing to close by accident. I chose this over a VBS or PowerShell wrapper because it adds no script host, no deprecated component and the task still tracks the real process for restart-on-failure. On a Windows without `--headless`, use `powershell.exe -WindowStyle Hidden -Command "& 'knockd.exe' serve ..."` as the task action.
 - **Sessions survive a serve restart.** `serve` spawns `knockd launch` with `CREATE_BREAKAWAY_FROM_JOB` (falling back to a normal spawn if the job forbids it), so restarting the task does not kill a running agent. Still, do not re-run the installer while an agent is mid-run.
@@ -134,7 +153,7 @@ knockd doctor            # every inbox; --label L for one
 
 ## Running as a service
 
-`examples/knockd.service` (systemd user unit) and `examples/example.knockd.plist` (launchd agent) use placeholder paths. `scripts/lint-services.sh` validates them in a container and runs in CI; `scripts/lint-services.sh --self-test` shows the lint rejects a broken copy. On Windows see the install script above.
+[knockd.service](examples/knockd.service) (systemd user unit) and [example.knockd.plist](examples/example.knockd.plist) (launchd agent) use placeholder paths. `scripts/lint-services.sh` validates them in a container and runs in CI. On Windows see [Windows logon task with a Cloudflare tunnel](#windows-logon-task-with-a-cloudflare-tunnel).
 
 ### stoa as a launchd agent (macOS)
 
@@ -159,10 +178,18 @@ knockd doctor            # every inbox; --label L for one
 
 ## Build
 
-Pure-Rust dependencies. TLS goes through native-tls (SChannel on Windows).
+Prefer the [verified release archive](../../docs/cli-inboxes.md#1-get-the-listener).
+To build a Windows executable from source, use a Git checkout of the desired
+tag, Rust with the Windows GNU toolchain, and run from the repository root.
+TLS goes through native-tls (SChannel on Windows).
 
 ```powershell
-cargo +stable-x86_64-pc-windows-gnu build --release
+cargo +stable-x86_64-pc-windows-gnu build --release --locked -p knockd
+.\target\release\knockd.exe --version
+git rev-parse HEAD
 ```
 
-`native-tls` is pinned to 0.2.14 and `schannel` to 0.1.27. Newer schannel uses raw-dylib imports, which on windows-gnu need `dlltool` plus GNU `as`. Lift the pins when building with MSVC.
+The two revisions should match for a clean checkout. An archive without Git
+metadata may report `unknown`. The revision identifies the source commit and
+does not attest to uncommitted changes. Keep the dependency versions pinned
+by the lockfile for either Windows toolchain.

@@ -1,11 +1,16 @@
 [package]
 name = "knockd"
+build = "../build.rs"
 version = "0.1.0"
 edition = "2021"
 description = "Sidecar that receives stoa knock events (MCP Events webhook delivery) and wakes a waiting agent"
 license.workspace = true
 rust-version.workspace = true
 publish = false
+
+[[test]]
+name = "version"
+path = "../version.rs"
 
 [dependencies]
 base64 = "0.22"

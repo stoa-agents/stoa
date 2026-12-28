@@ -9,6 +9,15 @@
 set -euo pipefail
 tag="${1:-stoa:check}"
 build_args=()
+revision="${STOA_GIT_SHA:-}"
+if [ -z "$revision" ] && [ -e .git ]; then
+  revision="$(git --git-dir=.git rev-parse --verify HEAD 2>/dev/null || true)"
+fi
+if [ -n "$revision" ]; then
+  [[ "$revision" =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ ]] || { echo "expected a full Git commit hash" >&2; exit 1; }
+  revision=$(printf %s "$revision" | tr 'A-F' 'a-f')
+  build_args+=(--build-arg "STOA_GIT_SHA=$revision")
+fi
 if [ -n "${IMAGE_FEATURES:-}" ]; then
   build_args+=(--build-arg "FEATURES=$IMAGE_FEATURES")
 fi
@@ -30,5 +39,9 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 docker exec "$name" /usr/local/bin/stoa healthcheck
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/stoa/Cargo.toml | head -1)
+actual=$(docker exec "$name" /usr/local/bin/stoa --version)
+echo "$actual"
+[ "$actual" = "stoa $version (${revision:-unknown})" ] || { echo "unexpected stoa build revision" >&2; exit 1; }
 docker exec "$name" /usr/local/bin/stoa check
 echo "idle memory: $(docker stats --no-stream --format '{{.MemUsage}}' "$name")"

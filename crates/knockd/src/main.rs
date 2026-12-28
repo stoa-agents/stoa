@@ -356,6 +356,14 @@ fn main() {
     let opts = parse_opts(&args[1..]);
     let home = home_dir(&opts);
     let result = match cmd.as_str() {
+        "--version" | "-V" => {
+            println!(
+                "knockd {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("STOA_BUILD_SHA")
+            );
+            Ok(())
+        }
         "init" => cmd_init(&home, &opts),
         "login" => cmd_login(&home, &opts),
         "serve" => cmd_serve(&home, &opts),
@@ -388,6 +396,7 @@ fn usage() {
     eprintln!(
         "knockd {}\n\
          usage: knockd <command> [--home DIR] [options]\n\
+         \n  --version | -V   (print the package version and source commit)\
          \n  init --label L --callback https://host/path [--server URL] [--listen ADDR]\
          \n  login [--port 8791] [--scope \"knock.send offline_access\"]\
          \n  serve [--no-subscribe]\

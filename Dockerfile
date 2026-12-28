@@ -9,6 +9,8 @@ COPY crates ./crates
 # Optional extra Cargo features (all modules are in the default set).
 # Empty (default) builds with every module compiled in.
 ARG FEATURES=""
+# .git is excluded from the build context. scripts/image.sh supplies the commit.
+ARG STOA_GIT_SHA
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     if [ -n "$FEATURES" ]; then \
