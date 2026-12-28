@@ -30,6 +30,6 @@ fn version_reports_only_package_version_and_source_revision() {
                         .bytes()
                         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
-        assert_eq!(revision, env!("STOA_BUILD_SHA"));
+        assert_eq!(revision, env!("BUILD_REVISION"));
     }
 }

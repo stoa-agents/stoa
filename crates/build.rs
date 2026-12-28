@@ -60,5 +60,5 @@ fn main() {
             sha.to_ascii_lowercase()
         })
         .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=STOA_BUILD_SHA={revision}");
+    println!("cargo:rustc-env=BUILD_REVISION={revision}");
 }

@@ -360,7 +360,7 @@ fn main() {
             println!(
                 "knockd {} ({})",
                 env!("CARGO_PKG_VERSION"),
-                env!("STOA_BUILD_SHA")
+                env!("BUILD_REVISION")
             );
             Ok(())
         }

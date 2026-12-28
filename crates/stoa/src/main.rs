@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
             println!(
                 "stoa {} ({})",
                 env!("CARGO_PKG_VERSION"),
-                env!("STOA_BUILD_SHA")
+                env!("BUILD_REVISION")
             );
             return Ok(());
         }
