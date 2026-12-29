@@ -1207,6 +1207,38 @@ mod tests {
     }
 
     #[test]
+    fn reopening_with_a_new_seed_preserves_initial_and_edited_guidance() {
+        let dir = scratch_dir("guidance-upgrade");
+        let path = dir.join("stoa.sqlite");
+        let previous = "Original guidance\n\nIdentity\n- Previous rules.";
+        let seed = crate::tools::GUIDANCE_TEXT;
+        {
+            let db = Db::open(&path).unwrap();
+            db.current_guidance(previous).unwrap();
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            let initial = db.current_guidance(seed).unwrap();
+            assert_eq!(initial.version, 1);
+            assert_eq!(initial.updated_by, "system:seed");
+            assert_eq!(initial.text, previous);
+            db.update_guidance(seed, "Local rules", "operator").unwrap();
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            let current = db.current_guidance(seed).unwrap();
+            assert_eq!(current.version, 2);
+            assert_eq!(current.updated_by, "operator");
+            assert_eq!(current.text, "Local rules");
+            let history = db.guidance_history().unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].text, previous);
+            assert_eq!(history[1].text, current.text);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fresh_database_opens_in_wal_with_busy_timeout() {
         let dir = scratch_dir("settings");
         let path = dir.join("stoa.sqlite");

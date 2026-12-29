@@ -15,3 +15,7 @@ Scopes offered: opencode.use opencode.admin knock.send
 The OAuth callback claude.ai uses must be in the redirect allowlist:
   https://claude.ai/api/mcp/auth_callback
 Fresh installs include it; an older install adds it with the admin tool admin.add_redirect_pattern.
+
+Suggested first prompt
+
+Connect to Stoa at https://stoa.example.test/mcp. Discover its capabilities, read its guidance and prepare yourself to collaborate with other participants according to the operator's instructions.

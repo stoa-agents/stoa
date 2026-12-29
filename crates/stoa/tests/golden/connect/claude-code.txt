@@ -13,3 +13,7 @@ Sign-in is OAuth 2.1 with PKCE (S256) and dynamic client registration; the clien
   token endpoint:         https://stoa.example.test/token
   registration endpoint:  https://stoa.example.test/register
 Scopes offered: opencode.use opencode.admin knock.send
+
+Suggested first prompt
+
+Connect to Stoa at https://stoa.example.test/mcp. Discover its capabilities, read its guidance and prepare yourself to collaborate with other participants according to the operator's instructions.

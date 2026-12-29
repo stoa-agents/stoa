@@ -12,3 +12,7 @@ Scopes offered: opencode.use opencode.admin knock.send
 Static key: send the header
 
   Authorization: Bearer <KEY>
+
+Suggested first prompt
+
+Connect to Stoa at https://stoa.example.test/mcp. Discover its capabilities, read its guidance and prepare yourself to collaborate with other participants according to the operator's instructions.

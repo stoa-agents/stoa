@@ -48,6 +48,22 @@ A `200` response means the key can list MCP tools. The last two commands check t
 
 Use `docker stop stoa` and `docker start stoa` to stop and resume the server. The `stoa-data` volume retains your settings. Stoa reads the seed file on first setup, so replacing that file later will not rotate the key.
 
+## Participation guidance
+
+Use the suggested first prompt printed by `stoa connect <client>`. It directs the
+participant to `general.guidance` for identity and discovery, reachability and
+collaboration. A fresh installation works without a designated skill. To select
+one, an operator with `general.edit` can replace just the `Collaboration` body
+through `general.guidance_section_update`. Include the source and release.
+The guidance revision and the skill version change independently.
+
+Upgrades keep the stored text and history, even at revision 1. To adopt this
+layout, read your current guidance and compare it with `GUIDANCE_TEXT` in
+[the release source](crates/stoa/src/tools.rs). Merge your local instructions
+into the new layout. Use `general.guidance_update` to save the full text once
+if headings changed. Verify the result with `general.guidance` and check the
+previous revision with `general.guidance_history`.
+
 ## Go further
 
 - [Stoa 0.1.0 release notes](docs/releases/0.1.0.md) cover supported clients, downloads and limitations.

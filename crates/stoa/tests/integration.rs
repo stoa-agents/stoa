@@ -401,8 +401,7 @@ async fn initialize_advertises_stoa() {
     );
     assert_eq!(
         result["instructions"],
-        "Stoa supports agentic coordination across integrations. \
-         Discover available tools and capabilities and use those relevant to your task."
+        "Stoa enables multiparty agentic communication, coordination and the steering of agents and sessions across integrations. Discover the capabilities available to you. When first working through Stoa, read general.guidance for participation, reachability and collaboration instructions."
     );
     assert!(result["capabilities"]["tools"].is_object(), "{v}");
 }
@@ -1577,13 +1576,14 @@ async fn general_guidance_visible_and_callable_for_any_single_scope() {
             .and_then(|t| t.as_str())
             .unwrap_or("");
         for marker in [
-            "house rules",
-            "session ID",
-            "delivered, not answered",
-            "retry once",
-            "pinned model",
-            "test machines",
-            "does not enforce",
+            "Identity and discovery",
+            "Reachability",
+            "Collaboration",
+            "the operator has authorized it for that participant",
+            "message the existing session first",
+            "feedback.file_issue",
+            "temporary addresses",
+            "delivery, acknowledgement and completion",
         ] {
             assert!(text.contains(marker), "guidance missing '{marker}': {text}");
         }
@@ -1839,20 +1839,29 @@ async fn guidance_sections_read_by_name_and_editor_updates_one_section() {
     assert_eq!(status, 200, "{v}");
     assert_eq!(text_of(&v), factory);
 
-    // One section by name, case-insensitive, with its version metadata.
-    let (status, v) = h
-        .tool(
-            KNOCKONLY,
-            "general.guidance",
-            json!({"section": "assignments"}),
-        )
-        .await;
-    assert_eq!(status, 200, "{v}");
-    let sc = Harness::structured(&v);
-    assert_eq!(sc["section"], "Assignments", "{sc}");
-    assert_eq!(sc["version"], 1, "{sc}");
-    assert!(text_of(&v).starts_with("Assignments\n- When you receive work"));
-    assert!(text_of(&v).ends_with("then report."));
+    // The editor has no module scopes. Each section also works independently.
+    for heading in ["Identity and discovery", "Reachability", "Collaboration"] {
+        let (status, v) = h
+            .tool(
+                EDITOR,
+                "general.guidance",
+                json!({"section": heading.to_lowercase()}),
+            )
+            .await;
+        assert_eq!(status, 200, "{v}");
+        let sc = Harness::structured(&v);
+        assert_eq!(sc["section"], heading, "{sc}");
+        assert_eq!(sc["version"], 1, "{sc}");
+        let section = text_of(&v);
+        assert_eq!(sc["text"], section);
+        assert_eq!(
+            section,
+            factory
+                .split("\n\n")
+                .find(|part| part.starts_with(heading))
+                .unwrap()
+        );
+    }
 
     // An unknown section is rejected and names the real ones.
     let (_, v) = h
@@ -1871,7 +1880,7 @@ async fn guidance_sections_read_by_name_and_editor_updates_one_section() {
         .tool(
             KNOCKONLY,
             "general.guidance_section_update",
-            json!({"section": "Assignments", "text": "- Nope."}),
+            json!({"section": "Collaboration", "text": "- Nope."}),
         )
         .await;
     assert!(v.to_string().contains("insufficient_scope"), "{v}");
@@ -1888,12 +1897,12 @@ async fn guidance_sections_read_by_name_and_editor_updates_one_section() {
         names.iter().any(|n| n == "general.guidance_section_update"),
         "{names:?}"
     );
-    let new_body = "- Acknowledge within one hour.";
+    let new_body = "- Use the review skill from the shared repository, version 1.4.0.";
     let (status, v) = h
         .tool(
             EDITOR,
             "general.guidance_section_update",
-            json!({"section": "Assignments", "text": new_body}),
+            json!({"section": "Collaboration", "text": new_body}),
         )
         .await;
     assert_eq!(status, 200, "{v}");
@@ -1903,17 +1912,26 @@ async fn guidance_sections_read_by_name_and_editor_updates_one_section() {
 
     // The full text now differs only in that section's body.
     let (_, v) = h.tool(KNOCKONLY, "general.guidance", json!({})).await;
-    let start = factory.find("- When you receive work").unwrap();
-    let end = factory.find("\n\nFailure and retry").unwrap();
-    let expected = format!("{}{new_body}{}", &factory[..start], &factory[end..]);
+    let (prefix, _) = factory.split_once("\n\nCollaboration\n").unwrap();
+    let expected = format!("{prefix}\n\nCollaboration\n{new_body}");
     assert_eq!(text_of(&v), expected);
+    assert_eq!(Harness::structured(&v)["version"], 2);
+
+    let (_, v) = h
+        .tool(
+            ROOT_ADMIN,
+            "general.guidance",
+            json!({"section":"Collaboration"}),
+        )
+        .await;
+    assert_eq!(text_of(&v), format!("Collaboration\n{new_body}"));
     assert_eq!(Harness::structured(&v)["version"], 2);
 
     // Rejected section edits store nothing and keep the version.
     for (section, text) in [
-        ("Assignments", "  "),
+        ("Collaboration", "  "),
         ("Nope", "- x"),
-        ("Assignments", "- x\n\nSmuggled\n- y"),
+        ("Collaboration", "- x\n\nSmuggled\n- y"),
     ] {
         let (_, v) = h
             .tool(
@@ -1956,7 +1974,7 @@ async fn guidance_edit_tools_need_general_edit_and_reads_do_not() {
             .tool(
                 key,
                 "general.guidance_section_update",
-                json!({"section": "Assignments", "text": "- Nope."}),
+                json!({"section": "Collaboration", "text": "- Nope."}),
             )
             .await;
         assert_eq!(status, 403, "{v}");
@@ -1985,7 +2003,7 @@ async fn guidance_edit_tools_need_general_edit_and_reads_do_not() {
         .tool(
             EDITOR,
             "general.guidance_section_update",
-            json!({"section": "Assignments", "text": "- Section edit by a granted participant."}),
+            json!({"section": "Collaboration", "text": "- Section edit by a granted participant."}),
         )
         .await;
     assert_eq!(status, 200, "{v}");

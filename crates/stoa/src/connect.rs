@@ -225,6 +225,34 @@ pub fn render(client: &str, md: &Metadata) -> Result<String, String> {
             ));
         }
     }
+    // Suggest HTTPS or a loopback HTTP endpoint. Avoid copying arbitrary
+    // paths, userinfo or query parameters into a chat prompt.
+    // Setup instructions above retain the original resource URL.
+    let endpoint = match url::Url::parse(&md.resource) {
+        Ok(url)
+            if (url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && match url.host() {
+                        Some(url::Host::Domain("localhost")) => true,
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        _ => false,
+                    }))
+                && matches!(url.path(), "/mcp" | "/mcp/")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && !md.resource.chars().any(char::is_control) =>
+        {
+            url.to_string()
+        }
+        _ => "<configured MCP endpoint>".to_owned(),
+    };
+    out.push_str(&format!(
+        "\nSuggested first prompt\n\nConnect to Stoa at {endpoint}. \
+         Discover its capabilities, read its guidance and prepare yourself to collaborate with other participants according to the operator's instructions.\n"
+    ));
     Ok(out)
 }
 

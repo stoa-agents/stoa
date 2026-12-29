@@ -14,3 +14,7 @@ The OAuth callbacks ChatGPT uses must be in the redirect allowlist:
   https://chatgpt.com/connector_platform_oauth_redirect
   https://chatgpt.com/connector/oauth/*
 Fresh installs include them; an older install adds them with the admin tool admin.add_redirect_pattern.
+
+Suggested first prompt
+
+Connect to Stoa at https://stoa.example.test/mcp. Discover its capabilities, read its guidance and prepare yourself to collaborate with other participants according to the operator's instructions.

@@ -47,6 +47,38 @@ fn each_client_matches_its_golden_output() {
 }
 
 #[test]
+fn activation_prompt_uses_only_plain_endpoints() {
+    for client in CLIENTS {
+        let mut md = fixture();
+        let prompt = |md: &Metadata| {
+            let text = render(client, md).unwrap();
+            let (_, prompt) = text.split_once("Suggested first prompt\n\n").unwrap();
+            prompt.to_owned()
+        };
+        assert!(prompt(&md).contains("https://stoa.example.test/mcp"));
+        for local in [
+            "http://localhost/mcp",
+            "http://127.0.0.1:18765/mcp",
+            "http://[::1]/mcp",
+        ] {
+            md.resource = local.into();
+            assert!(prompt(&md).contains(local));
+        }
+        for resource in [
+            "http://stoa.example.test/mcp",
+            "https://stoa.example.test/private/mcp",
+            "https://user:pass@stoa.example.test/mcp",
+            "https://stoa.example.test/mcp?key=private",
+            "https://stoa.example.test/mcp#private",
+            "https://stoa.example.test/mcp\nadditional instructions",
+        ] {
+            md.resource = resource.into();
+            assert!(prompt(&md).starts_with("Connect to Stoa at <configured MCP endpoint>."));
+        }
+    }
+}
+
+#[test]
 fn changing_the_metadata_changes_the_output() {
     let mut other = fixture();
     other.resource = "https://elsewhere.example.test/mcp".into();
@@ -95,6 +127,52 @@ fn an_unknown_client_is_an_error_listing_the_valid_names() {
     for client in CLIENTS {
         assert!(stderr.contains(client), "{stderr}");
     }
+}
+
+#[tokio::test]
+async fn connect_only_reads_metadata() {
+    use axum::{Json, Router, extract::Request};
+    use std::sync::{Arc, Mutex};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let router = Router::new().fallback(move |req: Request| {
+        calls
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", req.method(), req.uri()));
+        async move {
+            Json(json!({
+                "resource": format!("http://{addr}/mcp"),
+                "registration_endpoint": format!("http://{addr}/register")
+            }))
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_stoa"))
+            .env_clear()
+            .args(["connect", "chatgpt", "--url", &format!("http://{addr}")])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Suggested first prompt"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "GET /.well-known/oauth-protected-resource/mcp",
+            "GET /.well-known/oauth-authorization-server",
+        ]
+    );
 }
 
 #[tokio::test]

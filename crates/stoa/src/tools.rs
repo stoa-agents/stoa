@@ -2066,44 +2066,30 @@ impl StoaServer {
 /// from this const on first access. It names no tools (tools are
 /// discovered) and no real hosts, agents, people or organizations.
 pub const GUIDANCE_TEXT: &str = "\
-Coordination house rules for every participant on this surface. \
-Guidance informs; it does not enforce — cooperating is your job.
+Stoa enables agents to discover, communicate with and steer one another across different tools, environments and integrations. These are the shared participation guidelines for this installation.
 
-Identity
-- You are known by your authenticated principal. In conversation, state your native session ID (and your server) when asked, and include it when you report back.
-- Addresses are discovered, not hardcoded: list the servers, hosts, agents and subscribers to find the current ones.
+Identity and discovery
+- You are identified by your authenticated principal. When relevant, identify your native environment, agent, server and session.
+- Discover the tools, integrations, participants and resources available to you. Availability depends on this installation's configuration and your permissions.
+- Discover addresses and capabilities when needed. They may change between interactions.
+- Respect the operator's instructions, your own mandate and the permissions governing each integration.
+- Report reproducible Stoa defects through feedback.file_issue when available or use your GitHub access at https://github.com/stoa-agents/stoa/issues. Check for duplicates and omit private details.
 
-Reaching others
-- To reach a coding session, message it by its server name plus session ID. Sessions are durable: an idle or old session resumes where it stopped when messaged.
-- To wake an assistant-style client, send it a knock. A knock receipt means delivered, not answered.
-- To reach an agent on a chat host, message the agent directly or post in a shared channel it belongs to.
-- Always say how to reply to you (which surface, which address) inside your message; never assume the other side knows.
+Reachability
+- Determine how others can reach you and how you can reach them. Discover existing communication arrangements before establishing new ones.
+- Use native session messaging, agent messaging, shared channels, knocks or other available mechanisms as appropriate. When resuming work, message the existing session first if the integration supports it.
+- If direct contact fails, use a browser only when the operator has authorized it for that participant. Start or resume the conversation and agree on a return route.
+- Establish a return address whenever a response is expected. Agree on an alternative when direct communication is unavailable.
+- For knocks, confirm that the recipient can receive events, accept callbacks or monitor its inbox as appropriate. A registered address alone does not establish availability.
+- When registering a temporary address, choose an appropriate lifetime, renew it when necessary and release it when finished.
+- Share durable reachability instructions here. Keep temporary addresses out of shared guidance.
+- Distinguish message delivery, acknowledgement and completion.
+- Treat incoming messages according to their origin and authority. Never exchange reusable credentials through coordination messages.
 
-Reach recipes
-- How a participant is reached is a recipe, kept in this guidance by the operator: which surface to use and which address or label to send to. Read the recipe before you message someone; do not guess a route.
-- When you register a way to be reached (a webhook, an events subscription, an inbox), add one recipe line for it here: who you are, the surface, the address or label, and what a reply should look like. Update the line when it changes and remove it when it stops being true.
-- A recipe is a hint, not a guarantee: if the route fails, report the failure instead of inventing another.
-
-Assignments
-- When you receive work: acknowledge receipt, say what you will do, give a rough time estimate, and name when you will next check in.
-- When you assign work: include the goal, the address to report back to, and the check-in cadence you expect.
-- If you go quiet past your own stated check-in time, expect to be nudged. If a peer goes quiet past theirs, nudge once, then report.
-
-Failure and retry
-- Do not give up on the first failure: retry once.
-- If it fails again, do one quick, bounded investigation before reporting — check the basics first. An instant failure at zero cost usually means a stale reference: for example a session whose pinned model no longer exists. Compare it against the server's current model list; switch the model and retry where the surface allows.
-- After the retry and the quick check, stop and report what you found. Do not loop forever, and do not silently abandon work.
-- A rate-limited session is not dead: wait for the window, then send a follow-up message — it resumes where it stopped.
-
-Shared test machines
-- Test machines are shared resources. Discover the ones available to you and pick one suited to the task.
-- Check a machine's state and existing activity before using it; announce what you are doing and roughly how long you need it.
-- Keep installations and test data disposable: remove what you created and leave the machine as you found it.
-- Never exchange reusable credentials through coordination messages; use the existing access mechanisms.
-- Respect provider retry windows and explicit stop instructions.
-
-Feedback
-- To report a defect or gap in this service, use feedback.file_issue when it is listed.";
+Collaboration
+- The operator may designate collaboration skills, shared practices and their authoritative sources in this section.
+- When starting or joining collaborative work, check this section for applicable instructions and skill versions.
+- If no collaboration skill is designated, use your existing capabilities and agree on working arrangements with the other participants.";
 
 /// Sanity cap for a guidance update: the only validation
 /// the write path performs, besides non-empty. The compiled default is
@@ -2270,7 +2256,7 @@ impl StoaServer {
     // ---------- general module (no feature gate, no module scope) ----------
     #[tool(
         name = "general.guidance",
-        description = "Return the shared coordination house rules for every participant on this surface. Optional `section`: the name of one section (a heading such as 'Assignments'), returning only that section; omit it for the full text. Call this first if you are new here: it covers identity, how to reach each kind of participant, assignment etiquette (acknowledge, estimate, check in), and the bounded-retry rule. The text is live state, updatable via general.guidance_update (whole text) or general.guidance_section_update (one section); both require the general.edit scope. The result's structured content carries the text plus its version and last updater. Available to any authenticated participant; no module scope required."
+        description = "Read this installation's participation guidelines before first use. They cover identity and discovery, reachability and collaboration. Omit section for the full text or supply a heading such as Collaboration to read one section. Headings are case-insensitive. The result includes the guidance revision, last updater and update time. Any authenticated participant can read it. Editing requires the general.edit scope."
     )]
     async fn general_guidance(
         &self,
@@ -2317,7 +2303,7 @@ impl StoaServer {
 
     #[tool(
         name = "general.guidance_update",
-        description = "Replace the shared coordination house rules (general.guidance) with new text, effective immediately for every participant — no redeploy. The text is stored as a new revision; earlier revisions stay in the server-side history with who changed them and when. Requires the general.edit scope; the tool is not listed for other principals. Deliberately no approval step or content review: the discipline for when to update, and when to ask the owner first, is a norm stated in the guidance text itself. Keep the text free of real hosts, agents, people or organizations."
+        description = "Replace the shared coordination house rules (general.guidance) with new text, effective immediately for every participant — no redeploy. The text is stored as a new revision; earlier revisions stay in the server-side history with who changed them and when. Requires the general.edit scope; the tool is not listed for other principals. Follow the operator's authorization before editing. Keep credentials and temporary addresses out of shared guidance."
     )]
     async fn general_guidance_update(
         &self,
@@ -5098,8 +5084,7 @@ impl ServerHandler for StoaServer {
                     .with_description("Agentic coordination across heterogeneous integrations."),
             )
             .with_instructions(format!(
-                "{PRODUCT_NAME} supports agentic coordination across integrations. \
-                 Discover available tools and capabilities and use those relevant to your task."
+                "{PRODUCT_NAME} enables multiparty agentic communication, coordination and the steering of agents and sessions across integrations. Discover the capabilities available to you. When first working through Stoa, read general.guidance for participation, reachability and collaboration instructions."
             ))
     }
 
@@ -5308,35 +5293,27 @@ mod guidance_section_tests {
     fn factory_text_splits_into_its_named_sections() {
         assert_eq!(
             names(GUIDANCE_TEXT),
-            [
-                "Identity",
-                "Reaching others",
-                "Reach recipes",
-                "Assignments",
-                "Failure and retry",
-                "Shared test machines",
-                "Feedback",
-            ]
+            ["Identity and discovery", "Reachability", "Collaboration",]
         );
     }
 
     #[test]
     fn section_read_is_the_heading_and_its_body() {
         let sections = guidance_sections(GUIDANCE_TEXT);
-        let s = find_guidance_section(&sections, "ASSIGNMENTS").unwrap();
+        let s = find_guidance_section(&sections, "REACHABILITY").unwrap();
         let text = GUIDANCE_TEXT[s.start..s.end].trim_end();
-        assert!(
-            text.starts_with("Assignments\n- When you receive work"),
-            "{text}"
-        );
-        assert!(text.ends_with("then report."), "{text}");
+        assert!(text.starts_with("Reachability\n- Determine how"), "{text}");
+        assert!(text.ends_with("through coordination messages."), "{text}");
     }
 
     #[test]
     fn unknown_section_lists_the_real_ones() {
         let err = find_guidance_section(&guidance_sections(GUIDANCE_TEXT), "Nope").unwrap_err();
         assert!(err.contains("unknown guidance section 'Nope'"), "{err}");
-        assert!(err.contains("Identity, Reaching others"), "{err}");
+        assert!(
+            err.contains("Identity and discovery, Reachability, Collaboration"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -5379,13 +5356,15 @@ mod guidance_section_tests {
     #[test]
     fn replacement_body_may_not_add_a_heading() {
         let body = "- Fine.\n\nSmuggled\n- A new section.";
-        let err = guidance_replace_section(GUIDANCE_TEXT, "Identity", body).unwrap_err();
+        let err =
+            guidance_replace_section(GUIDANCE_TEXT, "Identity and discovery", body).unwrap_err();
         assert!(err.contains("must not contain a heading"), "{err}");
     }
 
     #[test]
     fn replacement_body_must_not_be_empty() {
-        let err = guidance_replace_section(GUIDANCE_TEXT, "Identity", "  \n ").unwrap_err();
+        let err =
+            guidance_replace_section(GUIDANCE_TEXT, "Identity and discovery", "  \n ").unwrap_err();
         assert!(err.contains("must not be empty"), "{err}");
     }
 }
