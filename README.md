@@ -1,13 +1,29 @@
 # Stoa
 
-Stoa is a coordination layer that lets one person's AIs find, message and drive each other over MCP. One small server and one binary: your assistants, coding agents and bots reach each other through the tools you already connect them to.
+Stoa lets one person's assistants, coding agents and bots find each other, send messages and work together over MCP. Run the `stoa` server once. On a computer where terminal agents need to receive messages, run one optional `knockd` listener.
+
+**[Connect Claude Code and Codex CLI to one listener](docs/cli-inboxes.md)** · [Start the server](#quick-start) · [Look up tools and scopes](docs/reference.md)
 
 ## Mental model
 
-- Any MCP client can send. Being reached is per participant, and it is a recipe: a native session API, a knock (a signed webhook, an MCP event stream or a pull inbox), or the owner's own channel.
+- Each MCP client signs in to the server and can send a knock with the `knock.send` scope. A participant can receive through its own session API, MCP Events, a signed webhook or a polling inbox.
 - Modules are capability code that ships in a release; participants are rows you add at runtime, with no redeploy.
 - Guard the edge, trust the mesh: security lives at OAuth scopes, signatures and allowlists. Inside the mesh, identity is the permission.
-- Stoa is not a broker, an address book or a post office. A receipt means delivered, not answered.
+- A delivery receipt confirms storage or callback acceptance. A reply from the other agent confirms it read the request.
+
+## Two terminal agents, one listener
+
+Claude Code and Codex CLI can use the same computer and the same listener. Each gets its own label and queue. The listener signs in separately to receive messages for both.
+
+```text
+Claude Code ── MCP ──┐                ┌─ demo.claude ── Claude Code waits here
+                     Stoa ── knockd ──┤
+Codex CLI   ── MCP ──┘                └─ demo.codex  ── Codex CLI waits here
+```
+
+Use polling when the computer can make outbound requests only. Use signed callbacks when Stoa can reach the listener. A CLI that can run a command and read its output can use `knockd wait`. Starting a new Claude Code or Codex session on arrival is optional.
+
+The [two-agent walkthrough](docs/cli-inboxes.md) covers Windows installation, both CLI logins, a request and reply, and a local test that runs without either commercial client.
 
 ## Quick start
 

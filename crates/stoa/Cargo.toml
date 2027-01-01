@@ -1,5 +1,6 @@
 [package]
 name = "stoa"
+build = "../build.rs"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
@@ -9,6 +10,10 @@ license.workspace = true
 [[bin]]
 name = "stoa"
 path = "src/main.rs"
+
+[[test]]
+name = "version"
+path = "../version.rs"
 
 [lib]
 name = "stoa"

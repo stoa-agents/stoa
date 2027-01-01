@@ -1,5 +1,5 @@
 //! End-to-end knock test against the real `stoa` server binary (and, for the
-//! inbox recipe, the real `knockd` binary): no stub of either side. The three
+//! inbox recipes, the real `knockd` binary): no stub of either side. The three
 //! delivery recipes are exercised in one run, and each receiver rejects a
 //! tampered signature, body or timestamp. The only in-test pieces are the two
 //! plain webhook receivers (recipes 1 and 2) and the sender's HTTP client.
@@ -20,6 +20,7 @@ use stoa::util::sha256_hex;
 const ADMIN: &str = "e2e-admin-key-0123456789abcdef";
 const OWNER: &str = "e2e-owner-key-0123456789abcdef";
 const SENDER: &str = "e2e-sender-key-0123456789abcde";
+const REPLIER: &str = "e2e-replier-key-0123456789abcd";
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -94,6 +95,7 @@ async fn start_server() -> Server {
         {"name": "admin", "key_sha256": sha256_hex(ADMIN), "scopes": ["stoa.admin"]},
         {"name": "owner", "key_sha256": sha256_hex(OWNER), "scopes": ["knock.send"]},
         {"name": "sender", "key_sha256": sha256_hex(SENDER), "scopes": ["knock.send"]},
+        {"name": "replier", "key_sha256": sha256_hex(REPLIER), "scopes": ["knock.send"]},
     ]);
     std::fs::write(secrets.join("static-keys.json"), keys.to_string()).unwrap();
     let port = free_port();
@@ -350,24 +352,25 @@ fn knockd_binary() -> PathBuf {
         return PathBuf::from(p);
     }
     let sibling = Path::new(env!("CARGO_BIN_EXE_stoa")).with_file_name("knockd");
-    if !sibling.exists() {
-        // `cargo test -p stoa` does not build the sibling package's binary.
+    // `cargo test -p stoa` does not build a sibling package. Ask cargo once
+    // per suite, even if a previous run left an older binary in the target.
+    static BUILD: std::sync::Once = std::sync::Once::new();
+    BUILD.call_once(|| {
         let cargo = option_env!("CARGO").unwrap_or("cargo");
         let status = Command::new(cargo)
             .args(["build", "--locked", "-p", "knockd"])
             .status()
             .expect("run cargo to build knockd");
         assert!(status.success(), "cargo build -p knockd failed");
-    }
+    });
     sibling
 }
 
 fn knockd(bin: &Path, home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(bin)
-        .arg(args[0])
+        .args(args)
         .arg("--home")
         .arg(home)
-        .args(&args[1..])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .output()
@@ -376,6 +379,120 @@ fn knockd(bin: &Path, home: &Path, args: &[&str]) -> std::process::Output {
 
 fn count(dir: &Path) -> usize {
     std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+}
+
+/// Stand-ins for two local agents: one receiver, separate labels, no tunnel
+/// or model accounts. Run with --nocapture to see the request and reply.
+#[tokio::test]
+async fn e2e_two_agents() {
+    const CLAUDE: &str = "demo.claude";
+    const CODEX: &str = "demo.codex";
+    let bin = knockd_binary();
+    let server = start_server().await;
+    let home = Dir::new("two-agents");
+    let run = |args: &[&str]| {
+        let out = knockd(&bin, &home.0, args);
+        assert!(out.status.success(), "knockd {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&[
+        "init",
+        "--server",
+        &server.base,
+        "--label",
+        CLAUDE,
+        "--callback",
+        "http://127.0.0.1/knock",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    run(&["inbox", "add", CODEX, "--local"]);
+
+    // Use the test server's knock.send key in place of an interactive login.
+    // Both inboxes poll, so neither callback is contacted.
+    let path = home.0.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let poll = json!({"interval_secs": 1, "max_backoff_secs": 1});
+    config["poll"] = poll.clone();
+    config["inboxes"][0]["poll"] = poll;
+    config["client_id"] = json!("demo");
+    std::fs::write(path, config.to_string()).unwrap();
+    std::fs::write(
+        home.0.join("tokens.json"),
+        json!({"access_token": OWNER, "expires_at": now() + 3600}).to_string(),
+    )
+    .unwrap();
+    run(&["claim"]);
+    let _serve = Kill(
+        Command::new(&bin)
+            .args(["serve", "--home"])
+            .arg(&home.0)
+            .env_clear()
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn the shared knockd receiver"),
+    );
+
+    let expect_empty = |label: &str, timeout: &str| {
+        let out = knockd(
+            &bin,
+            &home.0,
+            &["wait", "--label", label, "--timeout", timeout],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "unexpected knock on {label}: {out:?}"
+        );
+    };
+    let exchange = async |key: &str, to: &str, args: Value| {
+        let receipt = structured(&server.tool(key, "knock.send", args.clone()).await);
+        assert_eq!(receipt["status"], "delivered", "{receipt}");
+        assert_eq!(receipt["backend"], "inbox");
+        assert_eq!(receipt["to"], to);
+
+        let output = run(&["wait", "--label", to, "--timeout", "15"]);
+        let line = output.trim().strip_prefix("KNOCK ").expect("one knock");
+        let got: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(got["to"], to);
+        assert_eq!(got["from"], args["from"]);
+        assert_eq!(got["reply"], args["reply"]);
+        assert_eq!(got["correlation_id"], "trial-001");
+        assert_eq!(got["message"], args["message"]);
+        let from = got["from"]["label"].as_str().unwrap();
+        let message = got["message"].as_str().unwrap();
+        println!("{from} -> {to}: {message}");
+        got
+    };
+    let request = exchange(
+        SENDER,
+        CODEX,
+        json!({
+            "to": CODEX,
+            "from": {"kind": "agent", "label": CLAUDE},
+            "reply": {"via": "stoa", "label": CLAUDE},
+            "correlation_id": "trial-001",
+            "message": "Can you see this test?",
+        }),
+    )
+    .await;
+    // Claude must not have received its own request.
+    expect_empty(CLAUDE, "0");
+    // Use the return address and correlation from the received knock.
+    exchange(
+        REPLIER,
+        CLAUDE,
+        json!({
+            "to": request["reply"]["label"],
+            "from": {"kind": "agent", "label": CODEX},
+            "correlation_id": request["correlation_id"],
+            "message": "Received",
+        }),
+    )
+    .await;
+    for label in [CLAUDE, CODEX] {
+        expect_empty(label, "3");
+    }
 }
 
 #[tokio::test]

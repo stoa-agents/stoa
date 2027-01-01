@@ -13,6 +13,14 @@ async fn main() -> anyhow::Result<()> {
     // Commands that must work without a valid configuration (or that read
     // none) run before the configuration is loaded.
     match args.get(1).map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!(
+                "stoa {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("BUILD_REVISION")
+            );
+            return Ok(());
+        }
         Some("--help" | "-h" | "help") => {
             print!("{}", stoa::cli::help());
             return Ok(());
